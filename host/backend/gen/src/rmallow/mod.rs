@@ -46,6 +46,7 @@ pub mod v610_43_02;
 pub mod v610_43_03;
 pub mod v610_57_04;
 pub mod v615_71_09;
+pub mod v615_71_10;
 pub mod v615_78_08;
 
 use crate::version::DriverVersion;
@@ -378,6 +379,14 @@ static PROFILES: &[Profile] = &[
         deprec: || v615_71_09::DEPREC,
         catch_all: || v615_71_09::CATCH_ALL,
         gss: || v615_71_09::GSS,
+    },
+    Profile {
+        version: DriverVersion::new(615, 71, 10),
+        ctrl: || v615_71_10::CTRL,
+        class: || v615_71_10::CLASS,
+        deprec: || v615_71_10::DEPREC,
+        catch_all: || v615_71_10::CATCH_ALL,
+        gss: || v615_71_10::GSS,
     },
     Profile {
         version: DriverVersion::new(615, 78, 8),
