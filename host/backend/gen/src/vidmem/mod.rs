@@ -50,6 +50,10 @@ pub mod v610_43_03;
 pub mod v610_57_04;
 pub mod v615_71_09;
 pub mod v615_78_08;
+pub mod v620_70_10;
+pub mod v620_73_04;
+pub mod v620_85_02;
+pub mod v621_73_03;
 
 use crate::version::DriverVersion;
 
@@ -198,6 +202,10 @@ static PROFILES: &[(DriverVersion, &Layout)] = &[
     (DriverVersion::new(610, 57, 4), &v610_57_04::LAYOUT),
     (DriverVersion::new(615, 71, 9), &v615_71_09::LAYOUT),
     (DriverVersion::new(615, 78, 8), &v615_78_08::LAYOUT),
+    (DriverVersion::new(620, 70, 10), &v620_70_10::LAYOUT),
+    (DriverVersion::new(620, 73, 4), &v620_73_04::LAYOUT),
+    (DriverVersion::new(620, 85, 2), &v620_85_02::LAYOUT),
+    (DriverVersion::new(621, 73, 3), &v621_73_03::LAYOUT),
 ];
 
 /// The layout for `v`: its own, or the nearest older release's.

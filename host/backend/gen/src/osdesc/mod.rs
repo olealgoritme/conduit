@@ -41,6 +41,10 @@ pub mod v610_43_03;
 pub mod v610_57_04;
 pub mod v615_71_09;
 pub mod v615_78_08;
+pub mod v620_70_10;
+pub mod v620_73_04;
+pub mod v620_85_02;
+pub mod v621_73_03;
 
 use crate::version::DriverVersion;
 
@@ -237,6 +241,22 @@ static PROFILES: &[Profile] = &[
     Profile {
         version: DriverVersion::new(615, 78, 8),
         osdesc: || v615_78_08::OSDESC,
+    },
+    Profile {
+        version: DriverVersion::new(620, 70, 10),
+        osdesc: || v620_70_10::OSDESC,
+    },
+    Profile {
+        version: DriverVersion::new(620, 73, 4),
+        osdesc: || v620_73_04::OSDESC,
+    },
+    Profile {
+        version: DriverVersion::new(620, 85, 2),
+        osdesc: || v620_85_02::OSDESC,
+    },
+    Profile {
+        version: DriverVersion::new(621, 73, 3),
+        osdesc: || v621_73_03::OSDESC,
     },
 ];
 
