@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 pub const IMAGE_BASE: &str = "https://cloud-images.ubuntu.com/noble/current";
 pub const IMAGE_FILE: &str = "noble-server-cloudimg-amd64-root.tar.xz";
@@ -347,6 +348,7 @@ pub fn create(o: CreateOpts) -> Result<()> {
     let tarball = get_image(o.tarball.as_deref())?;
     ensure_ssh_key()?;
 
+    let _net = net_lock()?;
     let mut c = VmConfig::new(
         &o.name,
         o.ram_mib,
@@ -494,6 +496,26 @@ pub struct ImportOpts {
     pub net_index: Option<u8>,
 }
 
+/// Do both paths lead to one file (a disk already sitting in its VM folder)?
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Held from picking a VM network number until vm.json records it, so two
+/// `create`/`import` runs cannot pick the same one.
+fn net_lock() -> Result<sys::Lock> {
+    std::fs::create_dir_all(paths::data_dir())?;
+    sys::lock(&paths::data_dir().join("net.lock"), Duration::ZERO).map_err(|_| {
+        oops(
+            "another `conduit create` or `conduit import` is running",
+            "Wait for it to finish, then try again",
+        )
+    })
+}
+
 /// Is any process holding this file open? (fuser exits 0 when one is.)
 fn in_use(p: &Path) -> bool {
     sys::have("fuser") && sys::quiet("fuser", &["-s", p.to_str().unwrap_or("")])
@@ -526,6 +548,7 @@ pub fn import(o: ImportOpts) -> Result<()> {
             "Pick another name",
         ));
     }
+    let _net = net_lock()?;
     let net_index = match o.net_index {
         Some(i) => {
             if let Some(other) = vm::all()
@@ -553,7 +576,7 @@ pub fn import(o: ImportOpts) -> Result<()> {
     let meta = std::fs::metadata(&src)?;
     if o.mv && std::fs::rename(&src, &dst).is_ok() {
         ui::info(format!("moved {} -> {}", src.display(), dst.display()));
-    } else {
+    } else if !same_file(&src, &dst) {
         if let Some(free) = sys::free_bytes(&dir) {
             let used = meta.blocks() * 512;
             if free < used + (1 << 30) {
@@ -572,6 +595,7 @@ pub fn import(o: ImportOpts) -> Result<()> {
             src.display(),
             ui::human_bytes(meta.blocks() * 512)
         ));
+        let had_dst = dst.exists();
         let ok = Command::new("cp")
             .args(["--sparse=always", "--reflink=auto"])
             .arg(&src)
@@ -580,7 +604,9 @@ pub fn import(o: ImportOpts) -> Result<()> {
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            let _ = std::fs::remove_file(&dst);
+            if !had_dst {
+                let _ = std::fs::remove_file(&dst);
+            }
             return Err(oops(
                 "copying the disk failed",
                 "Check free space and permissions, then try again",
