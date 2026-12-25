@@ -87,7 +87,8 @@ pub struct Launch {
 pub struct PendingPair {
     pub pairing: crate::gamestream::pairing::Pairing,
     pub pin: Option<String>,
-    pub cancelled: bool,
+    /// Tells a waiting request that a newer one took its place.
+    pub id: u32,
     pub since: Instant,
 }
 

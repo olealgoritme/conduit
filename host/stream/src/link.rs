@@ -374,6 +374,7 @@ fn input_conn(
     )?;
     let _ = s.get_ref().set_read_timeout(Some(Duration::from_secs(1)));
     let mut buf = [0u8; PKT_SIZE];
+    let mut held = Held::default();
     while sess.alive() {
         match s.read_exact(&mut buf) {
             Ok(()) => {}
@@ -392,10 +393,36 @@ fn input_conn(
             sess.request_idr();
             host.broker.kick();
         } else if allowed(&p) {
+            held.note(&p);
             host.broker.send_all(&[p]);
         }
     }
+    // A dropped link must not leave keys or buttons down in the guest.
+    host.broker.send_all(&held.releases());
     Ok(())
+}
+
+/// Keys and mouse buttons the link's viewer has down.
+#[derive(Default)]
+struct Held(std::collections::BTreeSet<(u16, i32)>);
+
+impl Held {
+    fn note(&mut self, p: &Pkt) {
+        if matches!(p.ty, broker::EV_KEY | broker::EV_BTN) {
+            if p.y != 0 {
+                self.0.insert((p.ty, p.x));
+            } else {
+                self.0.remove(&(p.ty, p.x));
+            }
+        }
+    }
+
+    fn releases(&self) -> Vec<Pkt> {
+        self.0
+            .iter()
+            .map(|&(ty, x)| Pkt::new(ty, x, 0, 0, 0))
+            .collect()
+    }
 }
 
 // ------------------------------------------------------------------ client side
@@ -757,6 +784,22 @@ pub fn connect(o: ConnectOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_still_held_gets_released() {
+        let mut held = Held::default();
+        held.note(&Pkt::new(broker::EV_KEY, 30, 1, 0, 0));
+        held.note(&Pkt::new(broker::EV_KEY, 31, 1, 0, 0));
+        held.note(&Pkt::new(broker::EV_KEY, 30, 0, 0, 0));
+        held.note(&Pkt::new(broker::EV_BTN, 0x110, 1, 0, 0));
+        assert_eq!(
+            held.releases(),
+            vec![
+                Pkt::new(broker::EV_KEY, 31, 0, 0, 0),
+                Pkt::new(broker::EV_BTN, 0x110, 0, 0, 0),
+            ]
+        );
+    }
 
     #[test]
     fn video_header_round_trip_and_bounds() {
