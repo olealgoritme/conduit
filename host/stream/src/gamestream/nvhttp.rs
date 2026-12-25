@@ -345,13 +345,11 @@ fn getservercert(host: &Host, req: &Request, s: &mut impl Write, uid: String) {
         .filter(|c| !c.is_control())
         .take(64)
         .collect::<String>();
+    let id = host.new_id();
     {
         let mut pairs = host.pairs.lock().unwrap();
         // Drop stale requests; a new request from the same client replaces its old one.
         pairs.retain(|_, p| p.since.elapsed() < PIN_WAIT);
-        if let Some(old) = pairs.get_mut(&uid) {
-            old.cancelled = true;
-        }
         if pairs.len() >= 8 {
             drop(pairs);
             reply(
@@ -369,7 +367,7 @@ fn getservercert(host: &Host, req: &Request, s: &mut impl Write, uid: String) {
             PendingPair {
                 pairing: Pairing::new(salt, cert, device.clone()),
                 pin: None,
-                cancelled: false,
+                id,
                 since: Instant::now(),
             },
         );
@@ -386,7 +384,7 @@ fn getservercert(host: &Host, req: &Request, s: &mut impl Write, uid: String) {
             pair_fail(s, "Pairing request cancelled");
             return;
         };
-        if p.cancelled {
+        if p.id != id {
             // replaced by a newer request from the same client: leave the new one alone
             drop(pairs);
             pair_fail(s, "Pairing request replaced");
@@ -426,7 +424,7 @@ pub fn enter_pin(host: &Host, pin: &str) -> Option<String> {
     let mut pairs = host.pairs.lock().unwrap();
     let p = pairs
         .values_mut()
-        .filter(|p| !p.cancelled && p.pairing.phase == Phase::WaitPin && p.pin.is_none())
+        .filter(|p| p.pairing.phase == Phase::WaitPin && p.pin.is_none())
         .max_by_key(|p| p.since)?;
     p.pin = Some(pin.to_string());
     let name = p.pairing.device.clone();
@@ -440,7 +438,7 @@ pub fn pending_pairs(host: &Host) -> Vec<String> {
         .lock()
         .unwrap()
         .values()
-        .filter(|p| !p.cancelled && p.pairing.phase == Phase::WaitPin)
+        .filter(|p| p.pairing.phase == Phase::WaitPin)
         .map(|p| p.pairing.device.clone())
         .collect()
 }
