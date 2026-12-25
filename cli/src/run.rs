@@ -720,6 +720,18 @@ fn vm_action_args(me: &str, name: &str, help: &str) -> Vec<String> {
     args
 }
 
+/// Fails if a window is already serving this VM's display socket.
+pub(crate) fn check_no_viewer(name: &str, rt: &Rt) -> Result<()> {
+    let dsock = rt.display_sock();
+    if dsock.exists() && sys::socket_live(&dsock) {
+        return Err(oops(
+            format!("a viewer for {name} is already open"),
+            "Look for its window, or close it first",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns true if Hyprland must be tuned for the whole run (old viewer without hook support).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_viewer(
@@ -732,13 +744,8 @@ pub(crate) fn start_viewer(
     fullscreen: bool,
     close_stops_vm: bool,
 ) -> Result<bool> {
+    check_no_viewer(name, rt)?;
     let dsock = rt.display_sock();
-    if dsock.exists() && sys::socket_live(&dsock) {
-        return Err(oops(
-            format!("a viewer for {name} is already open"),
-            "Look for its window, or close it first",
-        ));
-    }
     let _ = std::fs::remove_file(&dsock);
     let mut cmd = Command::new(viewer);
     let session = viewer_session(
@@ -1202,6 +1209,11 @@ pub fn view(
         },
     };
 
+    // Before anything is touched: the open window and its VM stay as they are.
+    if running {
+        check_no_viewer(&c.name, &rt)?;
+    }
+
     // Network, driver share etc. first: they may ask for a password, and
     // should fail before a window pops up.
     let parts = if running {
@@ -1261,7 +1273,10 @@ pub fn view(
     })();
     if let Err(e) = result {
         drop(lock);
-        let _ = down_inner(&c, true, false, Stop::Force);
+        // A VM that was running before this command is not ours to stop.
+        if !running {
+            let _ = down_inner(&c, true, false, Stop::Force);
+        }
         return Err(e);
     }
     ui::info(format!(

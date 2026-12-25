@@ -325,6 +325,10 @@ pub fn view(
         write_next_mode(&rt, Some(m))?;
         m
     };
+    // Before the error path below, which closes the VM's window.
+    if running {
+        run::check_no_viewer(name, &rt)?;
+    }
     let close_stops_vm = !running && !keep_running && config::close_stops_vm();
     let tune = if tune_hyprland {
         match hypr::instance() {
