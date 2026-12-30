@@ -44,6 +44,11 @@ use crate::adapter::AdapterContext;
 use crate::irql::PassiveLevel;
 use crate::sync::{PassiveMutex, PassiveMutexGuard, SpinLock};
 
+mod aperture;
+pub use aperture::{
+    map_aperture, note_missed_unmap, unmap_aperture, MapError, Window, KEPT, LOST, RUNS_MAPPED,
+};
+
 const KMD: DeviceOwner = DeviceOwner::KMD_RM;
 const TIMEOUT_MS: u64 = 2_500;
 const REPLY_MAX: usize = 512;
@@ -706,8 +711,7 @@ pub struct Created {
 pub struct CpuView {
     pub address: u64,
     pub len: u64,
-    /// Zero for the direct `pSystemMem` view.  Aperture unmaps use this value
-    /// only as a generation check for RM-backed views.
+    /// The host mapping's id; zero for the direct `pSystemMem` view.
     pub generation: u32,
 }
 
@@ -735,11 +739,11 @@ struct CpuChunk {
     host_id: u32,
 }
 
+/// A temporary view of part of an allocation (`with_cpu_range`).
 struct CpuMapping {
     view: CpuView,
     chunks: Vec<CpuChunk>,
     kernel_va: u64,
-    aperture_offset: Option<u64>,
 }
 
 struct Allocation {
@@ -751,8 +755,13 @@ struct Allocation {
     system_kernel_va: u64,
     pins: Vec<Pin>,
     mappings: Vec<HostMapping>,
+    /// A temporary view whose teardown failed, kept for another try. What dxgkrnl
+    /// mapped through the CPU host aperture is in `State::aperture`.
     cpu: Option<CpuMapping>,
     resident: Option<(u64, bool)>,
+    /// The first segment page, as the last aperture map stated it. Valid while the
+    /// allocation has a live aperture run (`aperture`).
+    segment_base: Option<u64>,
     poisoned: bool,
     /// What CreateAllocation wrote into the NVDA record. dxgkrnl hands the UMD
     /// the record the KMD's OpenAllocation writes (create's copy is dropped),
@@ -765,6 +774,30 @@ struct Allocation {
     scanout_gem: u32,
     /// The RM memory has 2-MiB pages (NvPerfMem 0x10): mappings may use them.
     huge: bool,
+}
+
+impl Allocation {
+    /// What a CPU mapping needs of the record, for use without the STATE lock.
+    fn rm_view(&self) -> Self {
+        Self {
+            id: self.id,
+            epoch: self.epoch,
+            memory: self.memory,
+            size: self.size,
+            system_memory: self.system_memory,
+            system_kernel_va: self.system_kernel_va,
+            pins: Vec::new(),
+            mappings: Vec::new(),
+            cpu: None,
+            resident: None,
+            segment_base: None,
+            poisoned: self.poisoned,
+            writeback: self.writeback,
+            surface: self.surface,
+            scanout_gem: 0,
+            huge: self.huge,
+        }
+    }
 }
 
 /// The record fields CreateAllocation wrote, re-applied at open.
@@ -816,6 +849,8 @@ struct State {
     next_handle: u32,
     /// The VA space of the paging copy channel and its two windows (`gpu_paging`).
     pg_space: Option<PgSpace>,
+    /// What is mapped through the CPU host aperture.
+    aperture: aperture::Aperture,
 }
 
 impl State {
@@ -833,6 +868,7 @@ impl State {
             idle_spaces: Vec::new(),
             next_handle: FIRST_DYNAMIC_HANDLE,
             pg_space: None,
+            aperture: aperture::Aperture::new(),
         }
     }
 
@@ -1793,6 +1829,7 @@ pub fn create(
         mappings: Vec::new(),
         cpu: None,
         resident: None,
+        segment_base: None,
         poisoned: false,
         writeback: Some(writeback),
         surface,
@@ -4464,6 +4501,7 @@ fn release_cpu_chunk(io: &Io<'_>, memory: u32, chunk: &mut CpuChunk) -> Result<(
     Ok(())
 }
 
+/// `expected_gpa`: the exact guest-physical address the host must place the chunk at.
 fn cpu_map_chunk(
     io: &Io<'_>,
     allocation: &Allocation,
@@ -4482,10 +4520,7 @@ fn cpu_map_chunk(
         None => nvrm::region_for(io.adapter, io.client.minor),
     }
     .ok_or(Error::Host)?;
-    let expected = match expected_gpa {
-        Some(base) => Some(base.checked_add(offset).ok_or(Error::WrongAddress)?),
-        None => None,
-    };
+    let expected = expected_gpa;
     let window_offset = match expected {
         Some(expected) => Some(
             expected
@@ -4578,25 +4613,13 @@ fn cpu_map_chunk(
     Ok(chunk)
 }
 
-fn cpu_map(
-    io: &Io<'_>,
-    allocation: &Allocation,
-    offset: u64,
-    len: u64,
-    aperture_offset: Option<u64>,
-    expected_gpa: Option<u64>,
-) -> Result<CpuMapping, Error> {
-    cpu_map_as(io, allocation, offset, len, aperture_offset, expected_gpa, _MEMORY_CACHING_TYPE::MmNonCached)
-}
-
-/// [`cpu_map`] whose guest view of RM memory has caching `cache`.
+/// A temporary view of at most `nvrm::MAX_MAP_BYTES` of the allocation, wherever the
+/// host places it; the guest's view of RM memory has caching `cache`.
 fn cpu_map_as(
     io: &Io<'_>,
     allocation: &Allocation,
     offset: u64,
     len: u64,
-    aperture_offset: Option<u64>,
-    expected_gpa: Option<u64>,
     cache: _MEMORY_CACHING_TYPE::Type,
 ) -> Result<CpuMapping, Error> {
     let end = offset.checked_add(len).ok_or(Error::Invalid)?;
@@ -4604,8 +4627,7 @@ fn cpu_map_as(
         || end > allocation.size
         || (allocation.system_memory == 0
             && (offset & (nm::PAGE_BYTES - 1) != 0 || len & (nm::PAGE_BYTES - 1) != 0))
-        || aperture_offset.is_some() != expected_gpa.is_some()
-        || (expected_gpa.is_none() && len > nvrm::MAX_MAP_BYTES)
+        || len > nvrm::MAX_MAP_BYTES
     {
         return Err(Error::Invalid);
     }
@@ -4627,51 +4649,25 @@ fn cpu_map_as(
             },
             chunks: Vec::new(),
             kernel_va: 0,
-            aperture_offset,
         });
     }
 
-    let count =
-        usize::try_from((len - 1) / nvrm::MAX_MAP_BYTES + 1).map_err(|_| Error::NoMemory)?;
     let mut chunks = Vec::new();
-    chunks
-        .try_reserve_exact(count)
-        .map_err(|_| Error::NoMemory)?;
-    let mut chunk_offset = offset;
-    while chunk_offset < end {
-        let chunk_len = (end - chunk_offset).min(nvrm::MAX_MAP_BYTES);
-        match cpu_map_chunk(io, allocation, chunk_offset, chunk_len, expected_gpa) {
-            Ok(chunk) => chunks.push(chunk),
-            Err(error) => {
-                for chunk in chunks.iter_mut() {
-                    let _ = release_cpu_chunk(io, allocation.memory, chunk);
-                }
-                return Err(error);
-            }
-        }
-        chunk_offset += chunk_len;
-    }
-    let physical = match expected_gpa {
-        Some(expected) => expected,
-        None => chunks
-            .first()
-            .map(|chunk| chunk.physical)
-            .ok_or(Error::Host)?,
-    };
+    chunks.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+    let chunk = cpu_map_chunk(io, allocation, offset, len, None)?;
     let mut pa: PHYSICAL_ADDRESS = unsafe { core::mem::zeroed() };
-    pa.QuadPart = physical as i64;
-    // A fixed aperture has contiguous placements by construction, so one
-    // aggregate guest view is valid. Dynamic mappings are limited to one chunk.
+    pa.QuadPart = chunk.physical as i64;
+    let generation = chunk.host_id;
+    chunks.push(chunk);
     let kernel_va = unsafe { MmMapIoSpace(pa, len, cache) } as u64;
     let mut mapping = CpuMapping {
         view: CpuView {
             address: kernel_va,
             len,
-            generation: chunks.first().map_or(0, |chunk| chunk.host_id),
+            generation,
         },
         chunks,
         kernel_va,
-        aperture_offset,
     };
     if kernel_va == 0 {
         let _ = cpu_unmap_for(io, allocation.memory, &mut mapping);
@@ -4746,35 +4742,9 @@ unsafe fn with_cpu_range_as(
     let (snapshot, existing, pending) = {
         let state = st();
         let a = state.allocation(id)?;
-        let pending = a
-            .cpu
-            .as_ref()
-            .is_some_and(|cpu| cpu.aperture_offset.is_none());
-        let existing = a.cpu.as_ref().and_then(|cpu| {
-            (cpu.aperture_offset.is_some() && (a.system_memory != 0 || cpu.kernel_va != 0))
-                .then_some(cpu.view)
-        });
-        (
-            Allocation {
-                id: a.id,
-                epoch: a.epoch,
-                memory: a.memory,
-                size: a.size,
-                system_memory: a.system_memory,
-                system_kernel_va: a.system_kernel_va,
-                pins: Vec::new(),
-                mappings: Vec::new(),
-                cpu: None,
-                resident: None,
-                poisoned: a.poisoned,
-                writeback: a.writeback,
-                surface: a.surface,
-                scanout_gem: 0,
-                huge: a.huge,
-            },
-            existing,
-            pending,
-        )
+        // What the CPU host aperture shows already is used through the KMD's view of it.
+        let existing = state.aperture.view_of(id, offset, length);
+        (a.rm_view(), existing, a.cpu.is_some())
     };
     let end = offset.checked_add(length).ok_or(Error::Invalid)?;
     if end > snapshot.size {
@@ -4795,11 +4765,8 @@ unsafe fn with_cpu_range_as(
             st().allocation_mut(id)?.cpu = Some(mapping);
             return Err(error);
         }
-    } else if st().allocation(id)?.cpu.is_some() && existing.is_none() {
-        return Err(Error::Busy);
     }
-    if let Some(view) = existing {
-        let address = view.address.checked_add(offset).ok_or(Error::Invalid)?;
+    if let Some(address) = existing {
         return Ok(view_copy(length, || f(0, address as *mut u8, length)));
     }
     if snapshot.system_memory != 0 {
@@ -4839,7 +4806,7 @@ unsafe fn with_cpu_range_as(
             guard = Some(lock(passive, Kind::CpuRange)?);
         }
         let mut mapping =
-            cpu_map_as(&io, &snapshot, map_offset, map_end - map_offset, None, None, cache)?;
+            cpu_map_as(&io, &snapshot, map_offset, map_end - map_offset, cache)?;
         let unlocked = if paging_op {
             knob.paging_copy_unlocked()
         } else {
@@ -5359,122 +5326,6 @@ fn gpu_paging_inner(
     result
 }
 
-/// Map a native CPU-host-aperture request.  pSystemMem is already the direct
-/// Lock2 view.  Device local memory uses NVOS33 and is placed in region 3, where
-/// the segment is, at exactly dxgkrnl's requested GPA.
-pub fn map_aperture(
-    passive: PassiveLevel,
-    adapter: &AdapterContext,
-    id: u32,
-    aperture_offset: u64,
-    expected_gpa: u64,
-) -> Result<CpuView, Error> {
-    let _guard = lock(passive, Kind::ApertureMap)?;
-    let client = st().client()?;
-    let io = Io {
-        passive,
-        adapter,
-        client,
-    };
-    let snapshot = {
-        let state = st();
-        let a = state.allocation(id)?;
-        Allocation {
-            id: a.id,
-            epoch: a.epoch,
-            memory: a.memory,
-            size: a.size,
-            system_memory: a.system_memory,
-            system_kernel_va: a.system_kernel_va,
-            pins: Vec::new(),
-            mappings: Vec::new(),
-            cpu: None,
-            resident: None,
-            poisoned: a.poisoned,
-            writeback: a.writeback,
-            surface: a.surface,
-            scanout_gem: 0,
-            huge: a.huge,
-        }
-    };
-    let mapped = cpu_map(
-        &io,
-        &snapshot,
-        0,
-        snapshot.size,
-        Some(aperture_offset),
-        Some(expected_gpa),
-    );
-    {
-        use helios_kmd_logic::sem_watch::map_op;
-        let (op, d) = match &mapped {
-            Ok(_) => (map_op::APERTURE_MAP, (expected_gpa >> 12) as u32),
-            Err(error) => (map_op::APERTURE_MAP_FAIL, 1 + *error as u32),
-        };
-        crate::ddi::sem_watch::note_map(id, op, (aperture_offset >> 12) as u32, d);
-    }
-    let mut mapping = mapped?;
-    let view = mapping.view;
-    let mut state = st();
-    let allocation = state.allocation_mut(id)?;
-    if allocation.cpu.is_some() {
-        drop(state);
-        let mut mapping = mapping;
-        let _ = cpu_unmap_for(&io, snapshot.memory, &mut mapping);
-        return Err(Error::Busy);
-    }
-    allocation.cpu = Some(mapping);
-    Ok(view)
-}
-
-pub fn unmap_aperture(
-    passive: PassiveLevel,
-    adapter: &AdapterContext,
-    aperture_offset: u64,
-) -> Result<(), Error> {
-    let _guard = lock(passive, Kind::ApertureUnmap)?;
-    let client = st().client()?;
-    let io = Io {
-        passive,
-        adapter,
-        client,
-    };
-    let (id, memory) = {
-        let state = st();
-        let allocation = state
-            .allocations
-            .iter()
-            .find(|a| {
-                a.cpu
-                    .as_ref()
-                    .is_some_and(|cpu| cpu.aperture_offset == Some(aperture_offset))
-            })
-            .ok_or(Error::Invalid)?;
-        (allocation.id, allocation.memory)
-    };
-    let mut mapping = st()
-        .allocation_mut(id)?
-        .cpu
-        .take()
-        .ok_or(Error::Invalid)?;
-    let unmapped = cpu_unmap_for(&io, memory, &mut mapping);
-    crate::ddi::sem_watch::note_map(
-        id,
-        helios_kmd_logic::sem_watch::map_op::APERTURE_UNMAP,
-        (aperture_offset >> 12) as u32,
-        unmapped.as_ref().err().map_or(0, |e| 1 + *e as u32),
-    );
-    match unmapped {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Preserve whatever remains live for a later retry or transport
-            // teardown; a failed host unmap is not permission to forget it.
-            st().allocation_mut(id)?.cpu = Some(mapping);
-            Err(error)
-        }
-    }
-}
-
 /// Destroy an allocation only after every GPU and CPU view is gone.  Failure
 /// leaves the record and its MDLs alive; the caller must not report reclamation
 /// or unlock pSystemMem early.
@@ -5513,9 +5364,10 @@ pub fn destroy(passive: PassiveLevel, adapter: &AdapterContext, id: u32) -> Resu
             }
         }
     }
-    // A CPU view dxgkrnl did not unmap first (an UnmapApertureSegment that came
-    // above PASSIVE leaves it, `cpu_host_aperture`) goes here: nothing maps the
+    // Aperture runs dxgkrnl did not unmap first (an UnmapCpuHostAperture that came
+    // above PASSIVE leaves them, `cpu_host_aperture`) go here: nothing maps the
     // allocation through the aperture once it is destroyed.
+    aperture::release_owner(&io, id)?;
     let cpu = st().allocation_mut(id)?.cpu.take();
     if let Some(mut mapping) = cpu {
         if let Err(error) = cpu_unmap_for(&io, memory, &mut mapping) {
@@ -5832,6 +5684,7 @@ pub fn discard(id: u32) -> Result<(), Error> {
     state.descs.drop_idle_of(id, &mut dead);
     drop(state);
     drop(dead);
+    aperture::forget_maps(Some(id));
     if let Some(cpu) = allocation.cpu.as_mut() {
         if cpu.kernel_va != 0 {
             // PASSIVE (DestroyAllocation); the host mapping is already gone.
@@ -5871,6 +5724,7 @@ pub fn forget(passive: PassiveLevel) {
     // object that could name them.
     let mut orphans = core::mem::take(&mut state.orphan_pins);
     drop(state);
+    aperture::forget_maps(None);
     unlock_pins(&mut orphans);
     for allocation in allocations.iter_mut() {
         if let Some(cpu) = allocation.cpu.as_mut() {

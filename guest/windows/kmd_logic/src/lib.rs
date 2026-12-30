@@ -72,6 +72,7 @@ pub mod hpd_wake;
 pub mod independent_flip;
 pub mod rm_resource_import;
 pub mod umd_version;
+pub mod aperture_runs;
 pub mod page_runs;
 pub mod rm_client;
 pub mod rm_batch;

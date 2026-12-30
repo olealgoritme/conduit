@@ -23,19 +23,27 @@
 //!    mis-mapped. dxgkrnl allocates aperture ranges allocation-sized in
 //!    practice; the counters prove or refute that assumption post-boot.
 //!
+//! 3. **Segment 3, native allocations (`native_id != 0`).** RM memory is mapped run by run,
+//!    so any subset of an allocation at any aperture pages is served, and any subset can be
+//!    unmapped (`virtio::native_memory::map_aperture`; the rules and what the page arrays
+//!    contain are described there). A request is mapped completely or refused.
+//!
 //! IRQL: `DxgkDdiMapCpuHostAperture` is documented PASSIVE (it does host
 //! round-trips here); a non-PASSIVE arrival is counted (`ChEi`) and refused.
 //! `DxgkDdiUnmapCpuHostAperture` at non-PASSIVE leaves the mapping in place
-//! (counted): a later `map_blob_at` self-heals via stale-overlap eviction.
+//! (counted): a later `map_blob_at` self-heals via stale-overlap eviction, and a later native
+//! map of the same pages unmaps them first.
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use helios_kmd_logic::aperture_runs::Refusal;
 use wdk_sys::ntddk::KeGetCurrentIrql;
 
 use crate::adapter::AdapterContext;
 use crate::ddi::create_allocation::{paging_alloc_info, PagingAllocInfo};
 use crate::dxgk::*;
+use crate::virtio::native_memory;
 
 pub static CPU_HOST_MAP_COUNT: AtomicU32 = AtomicU32::new(0);
 /// DDI-level unmap count. Reported as `ChUc` and through QUERY_STATS V3, so the
@@ -123,6 +131,9 @@ static AP_COUNTERS: crate::diag::CounterBlock = crate::diag::CounterBlock {
         f(b"ChEb", &BAR_AP_ERR_BOUNDS),
         f(b"ChEm", &BAR_AP_ERR_MAP),
         f(b"ChEu", &BAR_AP_ERR_UNRESOLVED_UNMAP),
+        e(b"ChRn", &native_memory::RUNS_MAPPED),
+        f(b"ChKept", &native_memory::KEPT),
+        f(b"ChLost", &native_memory::LOST),
         e(b"ChMc", &CPU_HOST_MAP_COUNT),
         e(b"ChUc", &CPU_HOST_UNMAP_COUNT),
         e(b"ChIq", &BAR_AP_LAST_IRQL),
@@ -318,6 +329,25 @@ unsafe fn validate_aperture_request(
     Ok(ValidatedApertureRange { offset, pages: n })
 }
 
+/// dxgkrnl's page array as a slice; `None` if it is empty, null, misaligned or names more
+/// pages than the aperture has.
+///
+/// # Safety
+/// `pages` holds `count` entries that nobody writes during the call. It may be paged memory:
+/// PASSIVE, and not under a spinlock.
+unsafe fn page_array<'a, T>(
+    pages: *const T,
+    count: u64,
+    bar: &crate::adapter::BarSegment,
+) -> Option<&'a [T]> {
+    if count == 0 || count > bar.size >> 12 || pages.is_null() || !pages.is_aligned() {
+        return None;
+    }
+    // SAFETY: non-null and aligned, `count` entries per the contract; the aperture has at most
+    // 2^52 pages, so the length fits.
+    Some(unsafe { core::slice::from_raw_parts(pages, usize::try_from(count).ok()?) })
+}
+
 pub unsafe extern "C" fn dxgkddi_map_cpu_host_aperture(
     h_adapter: *mut c_void,
     map: IN_CONST_PDXGKARG_MAPCPUHOSTAPERTURE,
@@ -353,33 +383,43 @@ pub unsafe extern "C" fn dxgkddi_map_cpu_host_aperture(
             BAR_AP_ERR_IRQL.fetch_add(1, Ordering::Relaxed);
             return STATUS_NO_MEMORY;
         }
-        let range = match unsafe { validate_aperture_request(args, &allocation, bar) } {
-            Ok(range) => range,
-            Err(refusal) => {
-                refusal.count(None);
-                return STATUS_NO_MEMORY;
-            }
+        // SAFETY: PASSIVE (checked above); both arrays hold NumberOfPages entries for the call.
+        let arrays = unsafe {
+            (
+                page_array(args.pCpuHostAperturePages, args.NumberOfPages, bar),
+                page_array(args.pMemorySegmentPages, args.NumberOfPages, bar),
+            )
         };
-        let Some(expected_gpa) = bar.gpa.checked_add(range.offset) else {
+        let (Some(aperture), Some(memory)) = arrays else {
+            BAR_AP_ERR_PARTIAL.fetch_add(1, Ordering::Relaxed);
             return STATUS_NO_MEMORY;
         };
+        // SAFETY: checked above.
         let passive = unsafe { crate::irql::PassiveLevel::assume() };
-        return match crate::virtio::native_memory::map_aperture(
+        let window = native_memory::Window {
+            gpa: bar.gpa,
+            bytes: bar.size,
+        };
+        let counter = match native_memory::map_aperture(
             passive,
             adapter,
             allocation.native_id,
-            range.offset,
-            expected_gpa,
+            window,
+            aperture,
+            memory,
         ) {
-            Ok(_) => {
+            Ok(()) => {
                 BAR_AP_MAPS.fetch_add(1, Ordering::Relaxed);
-                STATUS_SUCCESS
+                return STATUS_SUCCESS;
             }
-            Err(_) => {
-                BAR_AP_ERR_MAP.fetch_add(1, Ordering::Relaxed);
-                STATUS_NO_MEMORY
-            }
+            Err(native_memory::MapError::Request(refusal)) => match refusal {
+                Refusal::Empty | Refusal::UnknownBase => &BAR_AP_ERR_PARTIAL,
+                Refusal::ApertureBounds | Refusal::MemoryBounds => &BAR_AP_ERR_BOUNDS,
+            },
+            Err(native_memory::MapError::Memory(_)) => &BAR_AP_ERR_MAP,
         };
+        counter.fetch_add(1, Ordering::Relaxed);
+        return STATUS_NO_MEMORY;
     }
     let bar_active = adapter
         .bar_segment()
@@ -521,13 +561,12 @@ pub unsafe extern "C" fn dxgkddi_unmap_cpu_host_aperture(
     // hAllocation in this DDI — resolve by aperture offset.
     // SAFETY: our AdapterContext (DDI contract).
     let adapter = unsafe { &*(h_adapter as *const AdapterContext) };
-    let is_bar = adapter
+    let Some(bar) = adapter
         .bar_segment()
-        .as_ref()
-        .map_or(false, |b| b.seg_id == args.SegmentId as u32);
-    if !is_bar {
+        .filter(|b| b.seg_id == args.SegmentId as u32)
+    else {
         return STATUS_SUCCESS;
-    }
+    };
     if args.NumberOfPages == 0 || args.pCpuHostAperturePages.is_null() {
         return STATUS_SUCCESS;
     }
@@ -539,20 +578,22 @@ pub unsafe extern "C" fn dxgkddi_unmap_cpu_host_aperture(
     // SAFETY: KeGetCurrentIrql is callable at any IRQL.
     if unsafe { KeGetCurrentIrql() } != PASSIVE_LEVEL_IRQL {
         BAR_AP_ERR_IRQL.fetch_add(1, Ordering::Relaxed);
+        native_memory::note_missed_unmap();
         return STATUS_SUCCESS;
     }
     // SAFETY: as in the map DDI above — downstream of a runtime check, not of
     // the documented annotation. The non-PASSIVE arm leaves the mapping in place
     // (self-healed by the next `map_blob_at`) and holds no token.
     let passive = unsafe { crate::irql::PassiveLevel::assume() };
-    match crate::virtio::native_memory::unmap_aperture(passive, adapter, offset) {
-        Ok(()) => {
+    // SAFETY: PASSIVE (checked above); the array holds NumberOfPages entries for the call.
+    let pages = unsafe { page_array(args.pCpuHostAperturePages, args.NumberOfPages, bar) };
+    match pages.map_or(Ok(false), |p| native_memory::unmap_aperture(passive, adapter, p)) {
+        Ok(true) => {
             BAR_AP_UNMAPS.fetch_add(1, Ordering::Relaxed);
             return STATUS_SUCCESS;
         }
-        Err(crate::virtio::native_memory::Error::Invalid) => {
-            // Not a native aperture mapping: resolve the default Venus blob.
-        }
+        // Not a native aperture mapping: resolve the default Venus blob.
+        Ok(false) => {}
         Err(_) => return STATUS_NO_MEMORY,
     }
     let resid = adapter
