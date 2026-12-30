@@ -362,7 +362,7 @@ pub(crate) fn publish_counters() {
     let r = |c: &AtomicU32| c.load(Ordering::Relaxed);
     crate::diag::record_named_bytes(b"HwsCtxNv", r(&CTX_NATIVE));
     crate::diag::record_named_bytes(b"NvMfKickN", r(&MF_KICKS));
-    crate::diag::record_named_bytes(b"NvMfKick", r(&MF_KICK));
+    crate::diag::record_named_bytes(b"NvMfKickOn", r(&MF_KICK));
     crate::diag::record_named_bytes(b"HwsCtxNvFail", r(&CTX_NATIVE_FAIL));
     crate::diag::record_named_bytes(b"HwsCtxBad", r(&CTX_NVDA_BAD));
     crate::diag::record_named_bytes(b"HwsCtxSched", r(&CTX_NVDA_SCHED));
@@ -376,7 +376,7 @@ pub(crate) fn publish_counters() {
     crate::diag::record_named_bytes(b"HwsPrSub", r(&PRESENT_SUBMITS));
     crate::diag::record_named_bytes(b"HwsPrDone", r(&PRESENT_DONE));
     crate::diag::record_named_bytes(b"HwsPrNow", r(&PRESENT_NOW));
-    crate::diag::record_named_bytes(b"NvPrFence", r(&PRESENT_FENCE));
+    crate::diag::record_named_bytes(b"NvPrFenceOn", r(&PRESENT_FENCE));
     crate::diag::record_named_bytes(b"HwsPrSmf", r(&PRESENT_SMF));
     crate::diag::record_named_bytes(b"HwsPrNoView", r(&PRESENT_NO_VIEW));
     crate::diag::record_named_bytes(b"HwsPrOwn", r(&PRESENT_OWN));
@@ -402,7 +402,7 @@ pub(crate) fn publish_counters() {
         crate::diag::record_named_bytes(b"HwsSusAvgUs", stats.mean_us());
         crate::diag::record_named_bytes(b"HwsSusMaxUs", stats.max_us);
     }
-    crate::diag::record_named_bytes(b"NvSuspend", r(&SUSPEND_KNOB));
+    crate::diag::record_named_bytes(b"NvSuspendOn", r(&SUSPEND_KNOB));
     crate::diag::record_named_bytes(b"HwsSchedProp", r(&SCHED_PROPS));
     crate::diag::record_named_bytes(b"HwsPrioChg", r(&PRIO_CHANGES));
     crate::diag::record_named_bytes(b"HwsBands", r(&BANDS));

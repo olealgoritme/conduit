@@ -1,5 +1,5 @@
 //! Blt Presents on NVIDIA (native) contexts: what the two sides are, and the copy between two
-//! native surfaces (`NvBltCopy`, default 0). The rules are `helios_kmd_logic::native_blt`'s.
+//! native surfaces (`NvBltCopy`, default 1). The rules are `helios_kmd_logic::native_blt`'s.
 //!
 //! The way of a copy:
 //!
@@ -265,7 +265,7 @@ fn service(passive: PassiveLevel, adapter: &AdapterContext) {
 pub(crate) fn publish_counters() {
     let r = |c: &AtomicU32| c.load(Ordering::Relaxed);
     let rec = crate::diag::record_named_bytes;
-    rec(b"NvBltCopy", u32::from(copy_on()));
+    rec(b"NvBltCopyOn", u32::from(copy_on()));
     rec(b"NvBltNoHandle", r(&CLASSES[Class::NoHandle as usize]));
     rec(b"NvBltNN", r(&CLASSES[Class::BothNative as usize]));
     rec(b"NvBltNH", r(&CLASSES[Class::ToHelios as usize]));

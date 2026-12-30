@@ -26,8 +26,8 @@
 
 use crate::native_memory::{d3d_surface_bytes, D3dSurface};
 
-/// `NvBltCopy` (REG_DWORD): 1 = copy, 0 = only classify and count.
-pub const DEFAULT_KNOB: u32 = 0;
+/// `NvBltCopy` (REG_DWORD): 1 = copy, 0 = only classify and count. `NvBltCopyOn` = in force.
+pub const DEFAULT_KNOB: u32 = 1;
 
 /// `DXGK_CREATECONTEXTFLAGS.VirtualAddressing`.
 pub const CONTEXT_VIRTUAL_ADDRESSING: u32 = 1 << 2;
@@ -448,7 +448,7 @@ impl<const N: usize> Default for Table<N> {
 
 /// The counters `ddi/native_blt.rs` publishes (at most 14 characters).
 pub const COUNTERS: [&str; 16] = [
-    "NvBltCopy",
+    "NvBltCopyOn",
     "NvBltNoHandle",
     "NvBltNN",
     "NvBltNH",
