@@ -280,10 +280,18 @@ pub const D3D_KIND_AT: usize = 0x1ac;
 /// `NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE` there.
 const D3D_KIND_COMPRESSIBLE: u32 = 8 << 16;
 
+/// `+0x18` bit 16 marks a surface private to its process: set in the render targets and depth
+/// buffers of a D3D12 game, clear in every shared record of the captures and in the swap chain's.
+/// [`nm::is_shared_record`] alone also matches those private render targets.
+pub const PRIVATE_SURFACE_AT: usize = 0x18;
+pub const PRIVATE_SURFACE_BIT: u32 = 1 << 16;
+
 /// The compression (`NVOS32_ATTR_COMPR`, in place) a D3D record asks for, for GPU-only
 /// memory. A record the CPU maps, a shared one and system memory stay uncompressed.
 pub fn requested_compression(bytes: &[u8], system: bool) -> u32 {
-    if system || !nm::is_d3d_record(bytes) || !is_gpu_only_record(bytes) || nm::is_shared_record(bytes) {
+    let private = nm::get32(bytes, PRIVATE_SURFACE_AT).unwrap_or(0) & PRIVATE_SURFACE_BIT != 0;
+    let shared = !private && nm::is_shared_record(bytes);
+    if system || !nm::is_d3d_record(bytes) || !is_gpu_only_record(bytes) || shared {
         return 0;
     }
     nm::get32(bytes, D3D_ATTR_AT).unwrap_or(0) & ATTR_COMPR_MASK
@@ -497,6 +505,9 @@ mod tests {
         shared[nm::SHARED_USAGE_AT..nm::SHARED_USAGE_AT + 4].copy_from_slice(&nm::SHARED_USAGE_BIT.to_le_bytes());
         shared[nm::SHARED_BIND_AT..nm::SHARED_BIND_AT + 4].copy_from_slice(&nm::SHARED_BIND_BIT.to_le_bytes());
         assert_eq!(requested_compression(&shared, false), 0);
+        // A game's private render target has the same two bits, and bit 16 of +0x18.
+        shared[PRIVATE_SURFACE_AT..PRIVATE_SURFACE_AT + 4].copy_from_slice(&0x41_0000u32.to_le_bytes());
+        assert_eq!(requested_compression(&shared, false), 0x2000);
     }
 
     #[test]
