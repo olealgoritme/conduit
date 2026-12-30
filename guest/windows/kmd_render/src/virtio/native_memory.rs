@@ -401,6 +401,8 @@ static VIEW_US: AtomicU32 = AtomicU32::new(0);
 fn view_copy(length: u64, f: impl FnOnce() -> bool) -> bool {
     let start = now();
     let out = f();
+    // The aperture view is write-combined: drain the combining buffers before the GPU looks.
+    core::sync::atomic::fence(Ordering::SeqCst);
     VIEW_KIB.fetch_add(u32::try_from(length >> 10).unwrap_or(u32::MAX), Ordering::Relaxed);
     VIEW_US.fetch_add(np::ticks_to_us(now().saturating_sub(start)), Ordering::Relaxed);
     out

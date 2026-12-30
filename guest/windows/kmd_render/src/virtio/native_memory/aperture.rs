@@ -208,8 +208,10 @@ fn map_run(
     let mut pa: PHYSICAL_ADDRESS = unsafe { core::mem::zeroed() };
     pa.QuadPart = gpa as i64;
     // SAFETY: PASSIVE; the host placed `len` bytes at this address just now. Null is allowed:
-    // the aperture mapping stands without the KMD's own view.
-    let kernel_va = unsafe { MmMapIoSpace(pa, len, _MEMORY_CACHING_TYPE::MmNonCached) } as u64;
+    // the aperture mapping stands without the KMD's own view. Write-combined, as dxgkrnl maps the
+    // same pages into the application: Windows gives every mapping of a physical page the caching
+    // of its first one, so an uncached view here makes the application's writes uncached too.
+    let kernel_va = unsafe { MmMapIoSpace(pa, len, _MEMORY_CACHING_TYPE::MmWriteCombined) } as u64;
     Ok(ApertureMap {
         key: ar::UNBACKED,
         owner: allocation.id,
