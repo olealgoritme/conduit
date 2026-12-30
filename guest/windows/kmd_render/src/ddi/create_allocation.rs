@@ -2367,6 +2367,11 @@ unsafe fn destroy_allocation_ctx(
     }
     // `RvOff` 0x4000: its system pages are not its content any more (one load otherwise).
     if adapter.is_current_generation(ctx.serial) {
+        if crate::ddi::wddm_surface::nvidia_selected()
+            && crate::ddi::aperture_pages::tracked(ctx.resource_id)
+        {
+            crate::virtio::native_memory::drop_kept_pages(passive, adapter, ctx.resource_id);
+        }
         crate::ddi::aperture_pages::forget(ctx.resource_id);
     }
     adapter.producer.remove_allocation(allocation_handle);

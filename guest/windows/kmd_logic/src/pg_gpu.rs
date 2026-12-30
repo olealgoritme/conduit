@@ -323,6 +323,16 @@ pub const SYS_WINDOW_VA: u64 = 0x48_0000_0000;
 pub const SYS_WINDOW_BYTES: u64 = 512 << 20;
 /// Bytes per chunk (each chunk is mapped, pushed, waited for and unmapped).
 pub const CHUNK_BYTES: u64 = 256 << 20;
+/// The windows of the kept window-copy mappings (`native_blt::window_copy`): a frame's source
+/// and the window's pages stay mapped between frames, one pair per slot.
+pub const KEPT_SOURCE_VA: u64 = 0x50_0000_0000;
+pub const KEPT_PAGES_VA: u64 = 0x58_0000_0000;
+pub const KEPT_SLOTS: usize = 4;
+pub const KEPT_SLOT_BYTES: u64 = 128 << 20;
+pub const KEPT_WINDOW_BYTES: u64 = KEPT_SLOTS as u64 * KEPT_SLOT_BYTES;
+const _: () = assert!(SYS_WINDOW_VA + SYS_WINDOW_BYTES <= KEPT_SOURCE_VA);
+const _: () = assert!(KEPT_SOURCE_VA + KEPT_WINDOW_BYTES <= KEPT_PAGES_VA);
+const _: () = assert!(KEPT_PAGES_VA + KEPT_WINDOW_BYTES <= cp::MAX_VA);
 const _: () = assert!(CHUNK_BYTES + 2 * BIG_PAGE <= VID_WINDOW_BYTES);
 const _: () = assert!(CHUNK_BYTES + PAGE <= SYS_WINDOW_BYTES);
 const _: () = assert!(SYS_WINDOW_VA + SYS_WINDOW_BYTES <= cp::MAX_VA);

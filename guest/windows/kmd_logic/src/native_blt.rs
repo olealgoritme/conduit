@@ -596,7 +596,7 @@ impl<const N: usize> Default for Table<N> {
 }
 
 /// The counters `ddi/native_blt.rs` publishes (at most 14 characters).
-pub const COUNTERS: [&str; 22] = [
+pub const COUNTERS: [&str; 24] = [
     "NvBltCopyOn",
     "NvBltNoHandle",
     "NvBltNN",
@@ -619,6 +619,8 @@ pub const COUNTERS: [&str; 22] = [
     "NvBltWinFl",
     "NvBltWinFmt",
     "NvBltWinDst",
+    "NvBltWinMap",
+    "NvBltWinGpu",
 ];
 
 #[cfg(test)]

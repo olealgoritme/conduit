@@ -28,7 +28,8 @@
 //! `NvBltMaxUs` the time of the copies (map, copy, unmap). Into window surfaces: `NvBltWin` could
 //! be copied, `NvBltWinWhyN` not, `NvBltWinWhy` the last reason; `NvBltWinFl` the last present
 //! flags, `NvBltWinFmt` the source record's format << 16 | the destination's DXGI format,
-//! `NvBltWinDst` the destination's width << 16 | height.
+//! `NvBltWinDst` the destination's width << 16 | height; `NvBltWinMap` copies that had to map
+//! their surfaces, `NvBltWinGpu` the microseconds waited for the copies themselves.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -312,7 +313,7 @@ fn run(
             // Reserved here: `pages` appends under a spinlock.
             pfns.try_reserve(count).map_err(|_| WHY_NO_PAGES)?;
             crate::ddi::aperture_pages::pages(copy.destination, count, pfns).ok_or(WHY_NO_PAGES)?;
-            CopyTo::Pages { pfns, window }
+            CopyTo::Pages { resource: copy.destination, pfns, window }
         }
     };
     gpu_copy(passive, adapter, copy.source, to, copy.bytes)
@@ -378,6 +379,9 @@ pub(crate) fn publish_counters() {
     rec(b"NvBltWinFl", r(&WIN_FLAGS));
     rec(b"NvBltWinFmt", r(&WIN_FORMATS));
     rec(b"NvBltWinDst", r(&WIN_SIZE));
+    let (maps, gpu_us) = crate::virtio::native_memory::window_copy_counters();
+    rec(b"NvBltWinMap", maps);
+    rec(b"NvBltWinGpu", gpu_us);
 }
 
 // ── the thread ───────────────────────────────────────────────────────────────────────────────

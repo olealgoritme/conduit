@@ -872,6 +872,8 @@ struct State {
     next_handle: u32,
     /// The VA space of the paging copy channel and its two windows (`gpu_paging`).
     pg_space: Option<PgSpace>,
+    /// The window copies' mappings in that space, by slot (`map_kept`).
+    kept: [Option<Kept>; pg_gpu::KEPT_SLOTS],
     /// What is mapped through the CPU host aperture.
     aperture: aperture::Aperture,
 }
@@ -891,6 +893,7 @@ impl State {
             idle_spaces: Vec::new(),
             next_handle: FIRST_DYNAMIC_HANDLE,
             pg_space: None,
+            kept: [const { None }; pg_gpu::KEPT_SLOTS],
             aperture: aperture::Aperture::new(),
         }
     }
@@ -1198,6 +1201,7 @@ pub fn install_client(
         state.by_process.clear();
         state.index_broken = false;
         state.pg_space = None;
+        state.kept = [const { None }; pg_gpu::KEPT_SLOTS];
         state
             .spaces
             .try_reserve_exact(1)
@@ -4957,12 +4961,45 @@ unsafe fn with_cpu_range_as(
 // the channel's `PgGpuChState` (`rm_ce_channel::Svc` word), `PgGpuChErr` (bring-up step << 24 |
 // error), `PgGpuEngine`, `PgGpuToken`, `PgGpuHung` releases that did not land.
 
-/// The paging copy channel's VA space and its two windows.
+/// The paging copy channel's VA space and its windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PgSpace {
     space: u32,
     vid: u32,
     sys: u32,
+    /// The windows of the kept window-copy mappings (`map_kept`).
+    kept_source: u32,
+    kept_pages: u32,
+}
+
+/// Where a chunk is mapped: the video memory's window and address, the system pages'.
+#[derive(Clone, Copy)]
+struct PgPlace {
+    vid: u32,
+    vid_va: u64,
+    sys: u32,
+    sys_va: u64,
+}
+
+impl PgSpace {
+    const fn paging(&self) -> PgPlace {
+        PgPlace {
+            vid: self.vid,
+            vid_va: pg_gpu::VID_WINDOW_VA,
+            sys: self.sys,
+            sys_va: pg_gpu::SYS_WINDOW_VA,
+        }
+    }
+
+    const fn kept(&self, slot: usize) -> PgPlace {
+        let at = slot as u64 * pg_gpu::KEPT_SLOT_BYTES;
+        PgPlace {
+            vid: self.kept_source,
+            vid_va: pg_gpu::KEPT_SOURCE_VA + at,
+            sys: self.kept_pages,
+            sys_va: pg_gpu::KEPT_PAGES_VA + at,
+        }
+    }
 }
 
 /// Why an operation went back to the CPU (`PgGpuFallWhy` low byte).
@@ -5090,10 +5127,12 @@ fn ensure_pg_space(io: &Io<'_>) -> Result<PgSpace, Error> {
     }
     let space = st().mint()?;
     io.rm_alloc(nd::H_DEVICE, space, cc::FERMI_VASPACE_A, &cc::vaspace_params_vidmm())?;
-    let mut made = PgSpace { space, vid: 0, sys: 0 };
+    let mut made = PgSpace { space, vid: 0, sys: 0, kept_source: 0, kept_pages: 0 };
     let windows = [
         (pg_gpu::VID_WINDOW_VA, pg_gpu::VID_WINDOW_BYTES),
         (pg_gpu::SYS_WINDOW_VA, pg_gpu::SYS_WINDOW_BYTES),
+        (pg_gpu::KEPT_SOURCE_VA, pg_gpu::KEPT_WINDOW_BYTES),
+        (pg_gpu::KEPT_PAGES_VA, pg_gpu::KEPT_WINDOW_BYTES),
     ];
     for (i, (va, len)) in windows.into_iter().enumerate() {
         let minted = st().mint();
@@ -5110,10 +5149,11 @@ fn ensure_pg_space(io: &Io<'_>) -> Result<PgSpace, Error> {
             let _ = io.rm_free(nd::H_DEVICE, space);
             return Err(error);
         }
-        if i == 0 {
-            made.vid = window;
-        } else {
-            made.sys = window;
+        match i {
+            0 => made.vid = window,
+            1 => made.sys = window,
+            2 => made.kept_source = window,
+            _ => made.kept_pages = window,
         }
     }
     st().pg_space = Some(made);
@@ -5121,6 +5161,7 @@ fn ensure_pg_space(io: &Io<'_>) -> Result<PgSpace, Error> {
 }
 
 /// What one chunk mapped.
+#[derive(Clone, Copy)]
 struct PgMapped {
     /// The OS descriptor of the system window, if one is mapped.
     desc: Option<u32>,
@@ -5152,24 +5193,36 @@ fn pg_map_chunk(
     vm: pg_gpu::VidMap,
     system: Option<(GpuSystem<'_>, pg_gpu::SysPages)>,
 ) -> Result<PgMapped, u32> {
+    pg_map_at(io, id, memory, space.paging(), vm, system)
+}
+
+/// [`pg_map_chunk`] at `at`.
+fn pg_map_at(
+    io: &Io<'_>,
+    id: u32,
+    memory: u32,
+    at: PgPlace,
+    vm: pg_gpu::VidMap,
+    system: Option<(GpuSystem<'_>, pg_gpu::SysPages)>,
+) -> Result<PgMapped, u32> {
     let piece = nm::MappingPiece {
-        va: pg_gpu::VID_WINDOW_VA,
+        va: at.vid_va,
         memory_offset: vm.map_offset,
         len: vm.map_len,
     };
     let mut mapped = Err(Error::Invalid);
     if vm.big {
         let flags = np::with_page_size(LOCAL_4K_MAP_FLAGS, np::MAP_PAGE_BIG);
-        mapped = map_in_window(io, memory, space.vid, flags, piece);
+        mapped = map_in_window(io, memory, at.vid, flags, piece);
     }
     if mapped.is_err() {
-        mapped = map_in_window(io, memory, space.vid, LOCAL_4K_MAP_FLAGS, piece);
+        mapped = map_in_window(io, memory, at.vid, LOCAL_4K_MAP_FLAGS, piece);
     }
     if let Err(error) = mapped {
         return Err(fall::VID_MAP | (error as u32) << 8);
     }
     let undo_vid = |io: &Io<'_>| {
-        if pg_unmap_one(io, space.vid, memory, pg_gpu::VID_WINDOW_VA).is_err() {
+        if pg_unmap_one(io, at.vid, memory, at.vid_va).is_err() {
             gpu_no_go(io.client.epoch, fall::UNMAP);
         }
     };
@@ -5196,11 +5249,11 @@ fn pg_map_chunk(
         DESC_NEW.fetch_add(1, Ordering::Relaxed);
     }
     let piece = nm::MappingPiece {
-        va: pg_gpu::SYS_WINDOW_VA,
+        va: at.sys_va,
         memory_offset: 0,
         len,
     };
-    if let Err(error) = map_in_window(io, desc, space.sys, cc::MAP_FLAGS_SYSMEM, piece) {
+    if let Err(error) = map_in_window(io, desc, at.sys, cc::MAP_FLAGS_SYSMEM, piece) {
         give_back_desc(io, desc, new);
         undo_vid(io);
         return Err(fall::SYS_MAP | (error as u32) << 8);
@@ -5214,9 +5267,14 @@ fn pg_map_chunk(
 
 /// Unmap one chunk's windows. `Err` when a window could not be emptied (the path is then off).
 fn pg_unmap_chunk(io: &Io<'_>, memory: u32, space: PgSpace, mapped: &PgMapped) -> Result<(), ()> {
+    pg_unmap_at(io, memory, space.paging(), mapped)
+}
+
+/// [`pg_unmap_chunk`] at `at`.
+fn pg_unmap_at(io: &Io<'_>, memory: u32, at: PgPlace, mapped: &PgMapped) -> Result<(), ()> {
     let mut ok = true;
     if let Some(desc) = mapped.desc {
-        if pg_unmap_one(io, space.sys, desc, pg_gpu::SYS_WINDOW_VA).is_ok() {
+        if pg_unmap_one(io, at.sys, desc, at.sys_va).is_ok() {
             // Freed unless another mapping shows it or it is kept idle (`NvPaging` 0x2).
             if release_desc(io, desc).is_err() {
                 // The descriptor stays allocated; the window is empty.
@@ -5225,7 +5283,7 @@ fn pg_unmap_chunk(io: &Io<'_>, memory: u32, space: PgSpace, mapped: &PgMapped) -
             ok = false;
         }
     }
-    if pg_unmap_one(io, space.vid, memory, pg_gpu::VID_WINDOW_VA).is_err() {
+    if pg_unmap_one(io, at.vid, memory, at.vid_va).is_err() {
         ok = false;
     }
     if ok {
@@ -5269,6 +5327,126 @@ pub fn gpu_paging(
     }
 }
 
+/// A window copy's surfaces, mapped until one of them goes or its pages change.
+struct Kept {
+    source: u32,
+    memory: u32,
+    map: pg_gpu::VidMap,
+    resource: u32,
+    pfns: Vec<u64>,
+    mapped: PgMapped,
+    /// The last use, from [`KEPT_CLOCK`].
+    used: u32,
+}
+
+static KEPT_CLOCK: AtomicU32 = AtomicU32::new(0);
+static KEPT_MAPS: AtomicU32 = AtomicU32::new(0);
+static KEPT_GPU_US: AtomicU32 = AtomicU32::new(0);
+
+/// (window copies that mapped their surfaces, microseconds waited for the copies).
+pub(crate) fn window_copy_counters() -> (u32, u32) {
+    (
+        KEPT_MAPS.load(Ordering::Relaxed),
+        KEPT_GPU_US.load(Ordering::Relaxed),
+    )
+}
+
+/// Map a window copy's source (id, RM memory, range) and destination pages, or find them
+/// mapped. Under the mutex.
+fn map_kept(
+    io: &Io<'_>,
+    space: PgSpace,
+    (source, memory, map): (u32, u32, pg_gpu::VidMap),
+    resource: u32,
+    (pfns, pages): (&[u64], pg_gpu::SysPages),
+) -> Result<PgPlace, u32> {
+    if map.map_len > pg_gpu::KEPT_SLOT_BYTES
+        || pages.count as u64 * pg_gpu::PAGE > pg_gpu::KEPT_SLOT_BYTES
+    {
+        return Err(fall::SHAPE);
+    }
+    let used = KEPT_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let slot = {
+        let mut state = st();
+        let hit = state.kept.iter_mut().enumerate().find_map(|(i, k)| {
+            let k = k.as_mut()?;
+            let same = (k.source, k.memory, k.resource) == (source, memory, resource)
+                && k.map == map
+                && k.pfns.as_slice() == pfns;
+            same.then(|| {
+                k.used = used;
+                i
+            })
+        });
+        if let Some(i) = hit {
+            return Ok(space.kept(i));
+        }
+        // A pair of the same surfaces is out of date; else a free slot; else the oldest.
+        let age = |k: &Kept| {
+            if (k.source, k.resource) == (source, resource) {
+                u32::MAX
+            } else {
+                used.wrapping_sub(k.used)
+            }
+        };
+        let stale = state.kept.iter().position(|k| k.as_ref().is_some_and(|k| age(k) == u32::MAX));
+        let free = state.kept.iter().position(Option::is_none);
+        let oldest = (0..pg_gpu::KEPT_SLOTS)
+            .max_by_key(|&i| state.kept[i].as_ref().map_or(0, age))
+            .unwrap_or(0);
+        stale.or(free).unwrap_or(oldest)
+    };
+    drop_kept(io, slot)?;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(pfns.len()).map_err(|_| fall::SHAPE)?;
+    copy.extend_from_slice(pfns);
+    let at = space.kept(slot);
+    let system = Some((GpuSystem { pfns, start: 0 }, pages));
+    let mapped = pg_map_at(io, source, memory, at, map, system)?;
+    KEPT_MAPS.fetch_add(1, Ordering::Relaxed);
+    st().kept[slot] = Some(Kept { source, memory, map, resource, pfns: copy, mapped, used });
+    Ok(at)
+}
+
+/// Empty a slot of [`map_kept`]. `Err`: its window could not be emptied (the path is off).
+/// Under the mutex.
+fn drop_kept(io: &Io<'_>, slot: usize) -> Result<(), u32> {
+    let (kept, space) = {
+        let mut state = st();
+        (state.kept[slot].take(), state.pg_space)
+    };
+    let (Some(kept), Some(space)) = (kept, space) else {
+        return Ok(());
+    };
+    pg_unmap_at(io, kept.memory, space.kept(slot), &kept.mapped).map_err(|()| {
+        gpu_no_go(io.client.epoch, fall::UNMAP);
+        fall::UNMAP
+    })
+}
+
+/// Empty the slots that name `source` or `resource` (0 = none). Under the mutex.
+fn drop_kept_of(io: &Io<'_>, source: u32, resource: u32) {
+    for slot in 0..pg_gpu::KEPT_SLOTS {
+        let named = st().kept[slot].as_ref().is_some_and(|k| {
+            source != 0 && k.source == source || resource != 0 && k.resource == resource
+        });
+        if named {
+            let _ = drop_kept(io, slot);
+        }
+    }
+}
+
+/// The window surface `resource` is being destroyed: its pages are Windows' again. PASSIVE.
+pub(crate) fn drop_kept_pages(passive: PassiveLevel, adapter: &AdapterContext, resource: u32) {
+    let Ok(_guard) = lock(passive, Kind::GpuPaging) else {
+        return;
+    };
+    let Ok(client) = st().client() else {
+        return;
+    };
+    drop_kept_of(&Io { passive, adapter, client }, 0, resource);
+}
+
 /// Where [`gpu_copy`] writes.
 #[derive(Clone, Copy)]
 pub(crate) enum CopyTo<'a> {
@@ -5277,6 +5455,8 @@ pub(crate) enum CopyTo<'a> {
     /// The rectangles of a window copy, into the system pages of the window's surface (resident
     /// for the copy: the Present that names it has not completed).
     Pages {
+        /// The KMD's resource the pages belong to.
+        resource: u32,
         pfns: &'a [u64],
         window: &'a helios_kmd_logic::native_blt::Window,
     },
@@ -5335,22 +5515,17 @@ pub(crate) fn gpu_copy(
     let from_va = pg_gpu::VID_WINDOW_VA + from_map.delta;
     let destination = match destination {
         CopyTo::Native(id) => id,
-        CopyTo::Pages { pfns, window } => {
+        CopyTo::Pages { resource, pfns, window } => {
             let pages = pg_gpu::sys_pages(0, window.bytes, pfns.len()).ok_or(fall::SHAPE)?;
-            let system = Some((GpuSystem { pfns, start: 0 }, pages));
-            let mapped = pg_map_chunk(&io, source, from, space, from_map, system)?;
+            let at = map_kept(&io, space, (source, from, from_map), resource, (pfns, pages))?;
+            // The copy's Present holds both allocations: their mappings stay for its time.
             drop(guard);
+            let vas = (at.vid_va + from_map.delta, at.sys_va);
+            let began = now();
             let ran = pg_channel::run(passive, adapter, &client, &op_guard, bytes, |p, first, sem, seq| {
-                pg_gpu::window_push(p, gen, first, (from_va, pg_gpu::SYS_WINDOW_VA), window, sem, seq)
+                pg_gpu::window_push(p, gen, first, vas, window, sem, seq)
             });
-            let Ok(_guard) = lock(passive, Kind::GpuPaging) else {
-                // The windows stay mapped: no later operation may use them.
-                gpu_no_go(client.epoch, fall::UNMAP);
-                return Err(fall::LOCK);
-            };
-            if pg_unmap_chunk(&io, from, space, &mapped).is_err() {
-                gpu_no_go(client.epoch, fall::UNMAP);
-            }
+            KEPT_GPU_US.fetch_add(np::ticks_to_us(now().saturating_sub(began)), Ordering::Relaxed);
             return ran.map(|_| ()).map_err(|error| fall::RUN | (error as u32) << 8);
         }
     };
@@ -5614,6 +5789,7 @@ pub fn destroy(passive: PassiveLevel, adapter: &AdapterContext, id: u32) -> Resu
     }
     unmapped?;
     // Its pages are VidMm's to free now: no idle descriptor may outlive it.
+    drop_kept_of(&io, id, 0);
     drop_idle_descs_of(&io, id);
     io.rm_free(nd::H_DEVICE, memory)?;
     super::nvda::forget_memory(memory);
@@ -5918,6 +6094,7 @@ pub fn forget(passive: PassiveLevel) {
     state.index_broken = false;
     state.idle_spaces.clear();
     state.pg_space = None;
+    state.kept = [const { None }; pg_gpu::KEPT_SLOTS];
     // Pins kept because the host's answer was unknown: the sweep closed every
     // object that could name them.
     let mut orphans = core::mem::take(&mut state.orphan_pins);
