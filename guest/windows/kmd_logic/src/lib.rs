@@ -91,6 +91,7 @@ pub mod execution_completion;
 pub mod flush_gate;
 pub mod flush_trace;
 pub mod rm_fence_present;
+pub mod present_fence;
 pub mod present_foreign;
 pub mod onscanout;
 pub mod window_copy;

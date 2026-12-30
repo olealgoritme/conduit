@@ -61,10 +61,12 @@
 //! * `SignalMonitoredFence` (kernel submissions, `RingBufferFenceRelease` 0): a
 //!   RenderGdi / PresentBlt request on a context with software queues is held
 //!   and written when that context's next software-queue submission completes
-//!   ([`HwQueueDone`]'s second write). Anything else is written with the CPU at
+//!   ([`HwQueueDone`]'s second write). A PresentBlt request on a native queue is
+//!   left to the Present submission, which names the same fence and value
+//!   (`NvPrFence`, [`submit_present`], `helios_kmd_logic::present_fence`). Anything else is written with the CPU at
 //!   the time of the call and the interrupt raised: correct for paging buffers
 //!   (this KMD's paging executor ran the operation synchronously in
-//!   BuildPagingBuffer), EARLY for RenderGdi / PresentBlt on NVDA contexts.
+//!   BuildPagingBuffer), EARLY for RenderGdi on NVDA contexts.
 
 use alloc::boxed::Box;
 use core::ffi::c_void;
@@ -80,6 +82,7 @@ use helios_kmd_logic::hws::{self as logic, PollNext, Progress};
 use helios_kmd_logic::native_completion::{Cover, Detect, Inflight, LatHist, LAT_BUCKETS};
 use helios_kmd_logic::native_channel as native_format;
 use helios_kmd_logic::native_hang::{self as hang, Action, Watch};
+use helios_kmd_logic::present_fence as pf;
 
 // ── counters (atomics; mirrored at PASSIVE by `publish_counters`) ──────────────────────────────
 static HWS_ENABLED: AtomicU32 = AtomicU32::new(0);
@@ -373,6 +376,13 @@ pub(crate) fn publish_counters() {
     crate::diag::record_named_bytes(b"HwsPrSub", r(&PRESENT_SUBMITS));
     crate::diag::record_named_bytes(b"HwsPrDone", r(&PRESENT_DONE));
     crate::diag::record_named_bytes(b"HwsPrNow", r(&PRESENT_NOW));
+    crate::diag::record_named_bytes(b"NvPrFence", r(&PRESENT_FENCE));
+    crate::diag::record_named_bytes(b"HwsPrSmf", r(&PRESENT_SMF));
+    crate::diag::record_named_bytes(b"HwsPrNoView", r(&PRESENT_NO_VIEW));
+    crate::diag::record_named_bytes(b"HwsPrOwn", r(&PRESENT_OWN));
+    crate::diag::record_named_bytes(b"HwsPrBusy", r(&PRESENT_BUSY));
+    crate::diag::record_named_bytes(b"HwsPrDirect", r(&PRESENT_DIRECT));
+    crate::diag::record_named_bytes(b"HwsPrMerge", r(&PRESENT_MERGED));
     crate::diag::record_named_bytes(b"HwsMfSig", r(&MF_SIGNALS));
     crate::diag::record_named_bytes(b"HwsPollTick", r(&POLL_TICKS));
     crate::diag::record_named_bytes(b"HwsSuspend", r(&SUSPENDS));
@@ -497,6 +507,11 @@ fn read_recovery_knobs() {
     RC_RESET.store(rc, Ordering::Relaxed);
     let kick = crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvMfKick"), 1);
     MF_KICK.store(kick, Ordering::Relaxed);
+    let present = crate::diag::read_config_dword(
+        crate::diag::KnobName::new(b"NvPrFence"),
+        pf::DEFAULT_KNOB,
+    );
+    PRESENT_FENCE.store(present, Ordering::Relaxed);
     read_suspend_knobs();
 }
 
@@ -614,8 +629,11 @@ struct Slot {
     inflight: Inflight<INFLIGHT>,
     /// Present submissions (`Flags.Present`: the DMA buffer is the one DxgkDdiPresent
     /// wrote, nothing for the channel to run) whose progress fence id this KMD writes
-    /// once the queue's earlier work is done ([`settle`]). 0 = free.
+    /// once the queue's earlier work is done ([`settle`]). 0 = free. Only for submissions
+    /// that complete on the queue's own progress fence.
     presents: [u64; PRESENTS],
+    /// Present submissions that complete on dxgkrnl's kernel-submission fence of the queue.
+    kernel: pf::Pending<PRESENTS>,
 }
 
 /// Present submissions one queue may have waiting at once; one more completes at once.
@@ -632,7 +650,22 @@ const EMPTY: Slot = Slot {
     cover: Cover::new(),
     inflight: Inflight::new(),
     presents: [0; PRESENTS],
+    kernel: pf::Pending::new(),
 };
+
+/// `NvPrFence` (`present_fence::DEFAULT_KNOB`), read at CreateHwQueue.
+static PRESENT_FENCE: AtomicU32 = AtomicU32::new(pf::DEFAULT_KNOB);
+/// `SignalMonitoredFence` requests left to their Present submission (`HwsPrSmf`), or written
+/// at once because the fence could not be locked (`HwsPrNoView`); Present submissions that
+/// complete on a fence other than the queue's own (`HwsPrOwn`), of which: came with earlier
+/// work of the queue outstanding (`HwsPrBusy`), were completed inside the submission through
+/// dxgkrnl's address (`HwsPrDirect`), shared a table entry (`HwsPrMerge`).
+static PRESENT_SMF: AtomicU32 = AtomicU32::new(0);
+static PRESENT_NO_VIEW: AtomicU32 = AtomicU32::new(0);
+static PRESENT_OWN: AtomicU32 = AtomicU32::new(0);
+static PRESENT_BUSY: AtomicU32 = AtomicU32::new(0);
+static PRESENT_DIRECT: AtomicU32 = AtomicU32::new(0);
+static PRESENT_MERGED: AtomicU32 = AtomicU32::new(0);
 
 static PRESENT_SUBMITS: AtomicU32 = AtomicU32::new(0);
 static PRESENT_DONE: AtomicU32 = AtomicU32::new(0);
@@ -641,33 +674,83 @@ static PRESENT_NOW: AtomicU32 = AtomicU32::new(0);
 /// The queue's progress fence, after completing every waiting Present submission
 /// whose predecessor is done: the GPU writes the ids of the UMD's submissions, in
 /// order, and this KMD writes a Present's id once the fence shows the id before it.
+/// The second value: the kernel-submission fence was written too, so the node is owed a
+/// `MONITORED_FENCE_SIGNALED` even if the progress fence did not move.
 /// Under the registry lock; atomics only.
-fn settle(slot: &mut Slot, queue: &NativeQueue) -> u64 {
+fn settle(slot: &mut Slot, queue: &NativeQueue) -> (u64, bool) {
     let mut value = queue.read_progress();
     loop {
         let Some(at) = (0..PRESENTS)
             .filter(|&i| slot.presents[i] != 0)
             .min_by_key(|&i| slot.presents[i])
         else {
-            return value;
+            break;
         };
         let id = slot.presents[at];
         if value.saturating_add(1) < id {
-            return value;
+            break;
         }
         slot.presents[at] = 0;
         queue.complete_progress(id);
         PRESENT_DONE.fetch_add(1, Ordering::Relaxed);
         value = value.max(id);
     }
+    let Some(due) = slot.kernel.take_due(value) else {
+        return (value, false);
+    };
+    // The view exists: `submit_present` queues here only with it, and it stays until the
+    // queue is dropped.
+    queue.complete_kernel_fence(due.value);
+    PRESENT_DONE.fetch_add(due.count, Ordering::Relaxed);
+    (value, true)
 }
 
 /// A Present submission on a native queue (`Flags.Present`): the copy is the Present
 /// path's own, so the channel gets nothing and the submission's progress fence id is
-/// written by [`settle`] after the queue's earlier submissions. <= DISPATCH.
-fn submit_present(adapter: &AdapterContext, queue: &NativeQueue, fence_id: u64) {
+/// written by [`settle`] after the queue's earlier submissions. The id belongs to the fence
+/// at `fence_cpu` (`HwQueueProgressFenceCpuVa`), which is dxgkrnl's fence for kernel
+/// submissions, not the queue's progress fence (`present_fence`). <= DISPATCH.
+fn submit_present(adapter: &AdapterContext, queue: &NativeQueue, fence_id: u64, fence_cpu: u64) {
     PRESENT_SUBMITS.fetch_add(1, Ordering::Relaxed);
     let key = queue as *const NativeQueue as usize;
+    let knob = PRESENT_FENCE.load(Ordering::Relaxed);
+    if pf::own_fence(knob, fence_cpu, queue.progress_fence_cpu()) {
+        PRESENT_OWN.fetch_add(1, Ordering::Relaxed);
+        let viewed = queue.has_kernel_fence_view(fence_cpu);
+        let mut queued = false;
+        let mut node = 0u32;
+        {
+            let mut guard = REGISTRY.lock();
+            if let Some(slot) = guard.slots.iter_mut().find(|slot| slot.queue == key) {
+                node = slot.node;
+                // Without a view of the progress fence its value is not known: due now.
+                let after = if queue.has_progress_view() {
+                    slot.progress.submitted
+                } else {
+                    0
+                };
+                if queue.read_progress() < after {
+                    PRESENT_BUSY.fetch_add(1, Ordering::Relaxed);
+                }
+                if viewed {
+                    if !slot.kernel.push(fence_id, after) {
+                        PRESENT_MERGED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    queued = true;
+                }
+            }
+        }
+        if queued {
+            // No submission of the channel's to record; `settle` completes it when due.
+            after_submit(adapter, key, None, 0);
+        } else {
+            // As the software queues do: through dxgkrnl's address, live for the call.
+            PRESENT_DIRECT.fetch_add(1, Ordering::Relaxed);
+            fence_max(fence_cpu as usize, fence_id);
+            signal_nodes(adapter, node_bit(node));
+        }
+        return;
+    }
     let waiting = {
         let mut guard = REGISTRY.lock();
         guard
@@ -757,6 +840,7 @@ fn register_queue(queue: &NativeQueue, node: u32) -> bool {
                 cover: Cover::new(),
                 inflight: Inflight::new(),
                 presents: [0; PRESENTS],
+                kernel: pf::Pending::new(),
             };
             true
         }
@@ -955,7 +1039,10 @@ pub(crate) fn poll_tick(adapter: &AdapterContext) {
             // SAFETY: a registered queue is live until DestroyHwQueue removed its
             // slot under this lock (see `Slot::queue`).
             let queue = unsafe { &*(slot.queue as *const NativeQueue) };
-            let value = settle(slot, queue);
+            let (value, kernel_moved) = settle(slot, queue);
+            if kernel_moved {
+                nodes |= node_bit(slot.node);
+            }
             if slot.progress.observe(value) {
                 nodes |= node_bit(slot.node);
                 progressed = true;
@@ -1362,7 +1449,10 @@ fn after_submit(adapter: &AdapterContext, queue: usize, fence_id: Option<u64>, e
             }
             // SAFETY: as in `poll_tick`.
             let q = unsafe { &*(slot.queue as *const NativeQueue) };
-            let value = settle(slot, q);
+            let (value, kernel_moved) = settle(slot, q);
+            if kernel_moved {
+                nodes |= node_bit(slot.node);
+            }
             if slot.progress.observe(value) {
                 nodes |= node_bit(slot.node);
                 note_progress(slot, &mut r.lat, Detect::Submit, value, now);
@@ -1397,7 +1487,10 @@ pub(crate) fn event_scan(adapter: &AdapterContext) {
         for slot in r.slots.iter_mut().filter(|slot| slot.queue != 0) {
             // SAFETY: as in `poll_tick`.
             let queue = unsafe { &*(slot.queue as *const NativeQueue) };
-            let value = settle(slot, queue);
+            let (value, kernel_moved) = settle(slot, queue);
+            if kernel_moved {
+                nodes |= node_bit(slot.node);
+            }
             if slot.progress.observe(value) {
                 nodes |= node_bit(slot.node);
                 note_progress(slot, &mut r.lat, Detect::Event, value, now);
@@ -1800,7 +1893,12 @@ pub unsafe extern "C" fn dxgkddi_submit_command_to_hw_queue(
         if let Some(queue) = unsafe { super::scheduler::native_queue_of(submit.hHwQueue) } {
             // SAFETY: our adapter (the queue is ours).
             let adapter = unsafe { &*(h_adapter as *const AdapterContext) };
-            submit_present(adapter, queue, submit.HwQueueProgressFenceId);
+            submit_present(
+                adapter,
+                queue,
+                submit.HwQueueProgressFenceId,
+                submit.HwQueueProgressFenceCpuVa as u64,
+            );
             return STATUS_SUCCESS;
         }
     }
@@ -2234,11 +2332,16 @@ pub unsafe extern "C" fn dxgkddi_validate_submit_command(
 /// context); a held write whose buffer is never submitted waits for the
 /// context's next submission.
 ///
+/// PresentBlt on a native queue: nothing is written here. The submission that
+/// follows names the same fence and value, and [`submit_present`] completes it. A
+/// fence written before its packet is queued completes nothing in dxgmms2
+/// (`helios_kmd_logic::present_fence`), and the next Present waits for good.
+///
 /// Everything else (paging, NVDA contexts) is written by the CPU now and the
 /// node is signalled (now and again on the next poll tick, in case dxgkrnl
 /// registers its wait after this call): correct for paging (the executor ran
-/// the operation synchronously in BuildPagingBuffer), EARLY for RenderGdi /
-/// PresentBlt on NVDA contexts (counted in `HwsSmfKind` bits 1/2).
+/// the operation synchronously in BuildPagingBuffer), EARLY for RenderGdi on
+/// NVDA contexts (seen in `HwsSmfKind` bit 1).
 pub unsafe extern "C" fn dxgkddi_signal_monitored_fence(
     h_context: IN_CONST_HANDLE,
     args: INOUT_PDXGKARG_SIGNALMONITOREDFENCE,
@@ -2295,6 +2398,24 @@ pub unsafe extern "C" fn dxgkddi_signal_monitored_fence(
             after_submit(adapter, 0, None, node);
         }
         return STATUS_SUCCESS;
+    }
+    if kind == pf::KERNEL_SUBMISSION_PRESENT_BLT && context.nvda() {
+        // SAFETY: null or a queue handle this driver returned (both queue kinds start with
+        // their tag; a software queue is not taken for a native one).
+        let native = unsafe { super::scheduler::native_queue_of(args.hHwQueue) };
+        if let Some(queue) = native {
+            let knob = PRESENT_FENCE.load(Ordering::Relaxed);
+            if pf::left_to_submission(knob, kind, fence as u64, queue.progress_fence_cpu()) {
+                let locked = crate::irql::PassiveLevel::try_assume()
+                    .is_some_and(|passive| queue.ensure_kernel_fence_view(passive, fence as u64));
+                if locked {
+                    PRESENT_SMF.fetch_add(1, Ordering::Relaxed);
+                    return STATUS_SUCCESS;
+                }
+                // Not locked: written now, and again by the submission (`HwsPrDirect`).
+                PRESENT_NO_VIEW.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
     let fence = fence as *mut u64;
     // SAFETY: dxgkrnl's kernel CPU view of the monitored fence, 8-aligned

@@ -937,6 +937,12 @@ pub(crate) struct NativeQueue {
     /// `lock_fence_view`) and its MDL; 0 when locking failed.
     fence_view: u64,
     fence_mdl: usize,
+    /// dxgkrnl's fence for kernel submissions on this queue (Blt Presents,
+    /// `helios_kmd_logic::present_fence`): the CPU address it named, claimed once by
+    /// `ensure_kernel_fence_view`, and our own locked view of it (0 = none) with its MDL.
+    kernel_fence_cpu: AtomicU64,
+    kernel_fence_view: AtomicU64,
+    kernel_fence_mdl: core::sync::atomic::AtomicUsize,
     /// Subchannel 4 bound to the copy class (`bind_copy_subchannel`), and how
     /// many submissions were inspected for it.
     copy_bound: core::sync::atomic::AtomicBool,
@@ -1126,6 +1132,9 @@ impl NativeQueue {
             progress_fence_cpu: progress_cpu,
             fence_view,
             fence_mdl,
+            kernel_fence_cpu: AtomicU64::new(0),
+            kernel_fence_view: AtomicU64::new(0),
+            kernel_fence_mdl: core::sync::atomic::AtomicUsize::new(0),
             copy_bound: core::sync::atomic::AtomicBool::new(false),
             copy_tries: AtomicU32::new(0),
             _progress_fence_gpu: progress_gpu,
@@ -1206,6 +1215,56 @@ impl NativeQueue {
             (*(self.fence_view as *const core::sync::atomic::AtomicU64))
                 .fetch_max(value, Ordering::AcqRel)
         };
+        true
+    }
+
+    /// Whether `read_progress` reads the fence (our view exists).
+    pub(crate) fn has_progress_view(&self) -> bool {
+        self.fence_view != 0 && self.fence_view % 8 == 0
+    }
+
+    /// The CPU address dxgkrnl gave for this queue's progress fence.
+    pub(crate) fn progress_fence_cpu(&self) -> u64 {
+        self.progress_fence_cpu
+    }
+
+    /// Lock and map dxgkrnl's kernel-submission fence at `cpu_va`, once per queue (dxgkrnl
+    /// keeps one for the queue's life). `true`: our view of exactly this fence exists.
+    /// `DxgkDdiSignalMonitoredFence`, with the fence live for the call.
+    pub(crate) fn ensure_kernel_fence_view(&self, _passive: PassiveLevel, cpu_va: u64) -> bool {
+        if cpu_va == 0 {
+            return false;
+        }
+        if self
+            .kernel_fence_cpu
+            .compare_exchange(0, cpu_va, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // The one claimer: nobody else stores the MDL or the view.
+            let (view, mdl) = lock_fence_view(cpu_va);
+            self.kernel_fence_mdl.store(mdl, Ordering::Relaxed);
+            self.kernel_fence_view.store(view, Ordering::Release);
+        }
+        self.has_kernel_fence_view(cpu_va)
+    }
+
+    /// Whether `complete_kernel_fence` writes the fence at `cpu_va`. Any IRQL.
+    pub(crate) fn has_kernel_fence_view(&self, cpu_va: u64) -> bool {
+        cpu_va != 0
+            && self.kernel_fence_cpu.load(Ordering::Acquire) == cpu_va
+            && self.kernel_fence_view.load(Ordering::Acquire) != 0
+    }
+
+    /// Write `value` into the kernel-submission fence (never moving it backwards) through our
+    /// view. `false` when there is none. Any IRQL.
+    pub(crate) fn complete_kernel_fence(&self, value: u64) -> bool {
+        let view = self.kernel_fence_view.load(Ordering::Acquire);
+        if view == 0 {
+            return false;
+        }
+        // SAFETY: a nonzero view is 8-aligned (`lock_fence_view` takes aligned addresses only
+        // and keeps the page offset); our MDL keeps it mapped until Drop.
+        unsafe { (*(view as *const AtomicU64)).fetch_max(value, Ordering::AcqRel) };
         true
     }
 
@@ -2931,6 +2990,12 @@ impl Drop for NativeQueue {
             unsafe { helios_unlock_system_buffer(self.fence_mdl as *mut c_void) };
             self.fence_mdl = 0;
             self.fence_view = 0;
+        }
+        let mdl = core::mem::take(self.kernel_fence_mdl.get_mut());
+        if mdl != 0 {
+            *self.kernel_fence_view.get_mut() = 0;
+            // SAFETY: as above, for `ensure_kernel_fence_view`'s MDL.
+            unsafe { helios_unlock_system_buffer(mdl as *mut c_void) };
         }
     }
 }
