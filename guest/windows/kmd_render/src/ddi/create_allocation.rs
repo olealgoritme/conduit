@@ -289,6 +289,8 @@ struct OpenAllocationContext {
     /// the Present can complete a flip of it (`helios_kmd_logic::flip_completion`) instead of
     /// failing it for want of an identity.
     host_less_placeholder: bool,
+    /// The native-memory id of an allocation the NVIDIA user-mode driver made (0 = none).
+    native_id: u32,
 }
 
 /// What one counted foreign open must give back.
@@ -601,6 +603,19 @@ pub unsafe fn present_alloc_info(
         return None;
     }
     open.present
+}
+
+/// The native-memory id behind an open handle of the current transport generation, 0 for any
+/// other allocation or handle.
+///
+/// # Safety
+/// As [`present_alloc_info`].
+pub(crate) unsafe fn present_native_id(adapter: &AdapterContext, h: HANDLE) -> u32 {
+    // SAFETY: as in `present_alloc_info`.
+    match unsafe { open_allocation_context(h) } {
+        Some(open) if adapter.is_current_generation(open.serial) => open.native_id,
+        _ => 0,
+    }
 }
 
 /// Whether `h` is an open handle of the current transport generation that the KMD recorded as a
@@ -4441,7 +4456,8 @@ static OPEN_WRITEBACK_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 /// Re-apply the create-time NVDA record values for a native allocation being
 /// opened (see the call site). Anything that is not an NVDA record of one of
-/// our native allocations is left untouched.
+/// our native allocations is left untouched. Returns the allocation's native-memory id, 0 for
+/// those.
 ///
 /// # Safety
 /// `info` is an entry of dxgkrnl's live `DXGKARG_OPENALLOCATION` array.
@@ -4449,19 +4465,19 @@ unsafe fn native_open_writeback(
     passive: crate::irql::PassiveLevel,
     dxg: &crate::dxgk::DXGKRNL_INTERFACE,
     info: &mut DXGK_OPENALLOCATIONINFO,
-) {
+) -> u32 {
     use helios_kmd_logic::native_memory as native;
     if !crate::virtio::nvda::enabled() {
-        return;
+        return 0;
     }
     let len = info.PrivateDriverDataSize as usize;
     if info.pPrivateDriverData.is_null() || len < native::ALLOCATION_PRIVATE_BYTES {
-        return;
+        return 0;
     }
     // SAFETY: dxgkrnl's writable per-allocation buffer of `len` bytes for this call.
     let bytes = unsafe { core::slice::from_raw_parts_mut(info.pPrivateDriverData as *mut u8, len) };
     if !native::is_nvda_allocation(bytes) {
-        return;
+        return 0;
     }
     let native_id = crate::adapter::producer::with_allocation_reference(
         passive,
@@ -4488,6 +4504,7 @@ unsafe fn native_open_writeback(
     if n == 1 || n % 64 == 0 {
         crate::diag::record_named_bytes(name, n);
     }
+    native_id
 }
 
 pub unsafe extern "C" fn dxgkddi_open_allocation(
@@ -4550,7 +4567,7 @@ pub unsafe extern "C" fn dxgkddi_open_allocation(
         // NVDA records: the UMD receives the record OpenAllocation leaves, not
         // the one CreateAllocation wrote (dxgkrnl refills it from the caller's
         // input before this call and copies only this one back).
-        unsafe { native_open_writeback(passive, dxg, info) };
+        let native_id = unsafe { native_open_writeback(passive, dxg, info) };
 
         // Capture the backing venus identity + geometry from the open-time
         // private data (the create-time `HeliosWddmAllocPrivate` write-back or a
@@ -4764,6 +4781,7 @@ pub unsafe extern "C" fn dxgkddi_open_allocation(
             present_buffer_capability,
             foreign_open: foreign_ref,
             host_less_placeholder,
+            native_id,
         });
         let registered = crate::adapter::producer::with_allocation_reference(
             passive,

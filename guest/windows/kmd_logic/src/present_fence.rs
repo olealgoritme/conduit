@@ -20,7 +20,8 @@
 //!
 //! So the request of `SignalMonitoredFence` is not written there: the submission carries the same
 //! fence and value, and [`Pending`] says when it is due: once the user-mode submissions the queue
-//! had been given before it are done.
+//! had been given before it are done, and once the Present's own copy is (`native_blt`), if it
+//! has one.
 
 /// `NvPrFence` (REG_DWORD): 1 = a Present submission completes on the fence it names, written at
 /// or after the submission. 0 = the earlier behaviour (written inside `SignalMonitoredFence`, and
@@ -57,12 +58,23 @@ struct Entry {
     after: u64,
     /// Submissions this entry stands for.
     count: u32,
+    copy: CopyStep,
+}
+
+/// The copy an entry waits for: what identifies it, and when it may start (apart from
+/// `Entry::after`, which grows when an entry takes over later submissions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStep {
+    None,
+    Waiting { token: u32, after: u64 },
+    Started { token: u32 },
 }
 
 const NONE: Entry = Entry {
     value: 0,
     after: 0,
     count: 0,
+    copy: CopyStep::None,
 };
 
 /// What [`Pending::take_due`] hands out: write `value` to the kernel fence; it completes `count`
@@ -98,13 +110,7 @@ impl<const N: usize> Pending<N> {
     /// `false`: the table was full and the newest entry took it over. That entry's submission
     /// then completes with this one: late, never early.
     pub fn push(&mut self, value: u64, after: u64) -> bool {
-        if self.len < N {
-            self.entries[self.len] = Entry {
-                value,
-                after,
-                count: 1,
-            };
-            self.len += 1;
+        if self.append(value, after, CopyStep::None) {
             return true;
         }
         let last = &mut self.entries[N - 1];
@@ -114,11 +120,61 @@ impl<const N: usize> Pending<N> {
         false
     }
 
+    fn append(&mut self, value: u64, after: u64, copy: CopyStep) -> bool {
+        if self.len == N {
+            return false;
+        }
+        self.entries[self.len] = Entry {
+            value,
+            after,
+            count: 1,
+            copy,
+        };
+        self.len += 1;
+        true
+    }
+
+    /// Whether [`Self::push_copy`] has room.
+    pub const fn has_room(&self) -> bool {
+        self.len < N
+    }
+
+    /// As [`Self::push`] for a submission whose copy `token` runs once the progress fence
+    /// reaches `after`. `false`: no room, nothing queued.
+    pub fn push_copy(&mut self, value: u64, after: u64, token: u32) -> bool {
+        self.append(value, after, CopyStep::Waiting { token, after })
+    }
+
+    /// The oldest copy that may start at `progress`, once.
+    pub fn start_copy(&mut self, progress: u64) -> Option<u32> {
+        for e in &mut self.entries[..self.len] {
+            if let CopyStep::Waiting { token, after } = e.copy {
+                if after > progress {
+                    return None;
+                }
+                e.copy = CopyStep::Started { token };
+                return Some(token);
+            }
+        }
+        None
+    }
+
+    /// Copy `token` is over (done or given up). `false`: not one of this queue's.
+    pub fn finish_copy(&mut self, token: u32) -> bool {
+        for e in &mut self.entries[..self.len] {
+            if e.copy == (CopyStep::Started { token }) {
+                e.copy = CopyStep::None;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Take every submission that is due at `progress`, as one write.
     pub fn take_due(&mut self, progress: u64) -> Option<Due> {
         let n = self.entries[..self.len]
             .iter()
-            .take_while(|e| e.after <= progress)
+            .take_while(|e| e.after <= progress && e.copy == CopyStep::None)
             .count();
         if n == 0 {
             return None;
@@ -274,6 +330,48 @@ mod tests {
         let mut p = Pending::<2>::new();
         assert!(p.push(1, 0));
         assert_eq!(p.take_due(0), Some(Due { value: 1, count: 1 }));
+    }
+
+    #[test]
+    fn a_copy_starts_after_the_work_before_it_and_holds_the_fence() {
+        let mut p = Pending::<4>::new();
+        assert!(p.push_copy(1, 5, 70));
+        assert!(p.push(2, 5));
+        assert_eq!(p.start_copy(4), None);
+        assert_eq!(p.start_copy(5), Some(70));
+        assert_eq!(p.start_copy(5), None);
+        // The later Present may not complete the earlier one's fence value.
+        assert_eq!(p.take_due(9), None);
+        assert!(!p.finish_copy(71));
+        assert!(p.finish_copy(70));
+        assert!(!p.finish_copy(70));
+        assert_eq!(p.take_due(9), Some(Due { value: 2, count: 2 }));
+    }
+
+    #[test]
+    fn copies_start_in_order() {
+        let mut p = Pending::<4>::new();
+        assert!(p.push_copy(1, 5, 70) && p.push_copy(2, 6, 71));
+        assert_eq!(p.start_copy(9), Some(70));
+        assert_eq!(p.start_copy(9), Some(71));
+        assert!(p.finish_copy(71));
+        assert_eq!(p.take_due(9), None);
+        assert!(p.finish_copy(70));
+        assert_eq!(p.take_due(9), Some(Due { value: 2, count: 2 }));
+    }
+
+    #[test]
+    fn a_full_table_does_not_delay_the_start_of_a_copy() {
+        // The work after the copy is held until the copy is over: a start that waited for it
+        // would never come.
+        let mut p = Pending::<1>::new();
+        assert!(p.has_room() && p.push_copy(1, 5, 70));
+        assert!(!p.has_room() && !p.push_copy(2, 6, 71));
+        assert!(!p.push(2, 6));
+        assert_eq!(p.start_copy(5), Some(70));
+        assert!(p.finish_copy(70));
+        assert_eq!(p.take_due(5), None);
+        assert_eq!(p.take_due(6), Some(Due { value: 2, count: 2 }));
     }
 
     #[test]

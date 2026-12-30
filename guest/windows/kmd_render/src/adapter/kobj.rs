@@ -210,6 +210,11 @@ impl AdapterContext {
         if crate::ddi::gdi_thread::leaked() {
             self.hpd_worker_leaked.store(1, Ordering::Release);
         }
+        // The native Blt copies' thread (`NvBltCopy`; a no-op when it never started).
+        crate::ddi::native_blt::stop();
+        if crate::ddi::native_blt::leaked() {
+            self.hpd_worker_leaked.store(1, Ordering::Release);
+        }
         // The mirror thread reads this context (the dump, the pacing snapshot): one that could not
         // be joined keeps it allocated, like a worker that could not be joined.
         if crate::ddi::mirror_thread::leaked() {

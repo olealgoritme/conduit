@@ -702,6 +702,13 @@ unsafe fn dxgkddi_present_inner(
                 }
             }
 
+            // NVIDIA contexts only: which allocations these are, and the copy between two native
+            // ones (`NvBltCopy`). The path below is the same either way.
+            if let (Some(adapter), Some(context)) = (adapter, present_context.as_ref()) {
+                // SAFETY: dxgkrnl's live args of a Blt Present; PASSIVE (this DDI).
+                unsafe { crate::ddi::native_blt::note_present(adapter, context, args) };
+            }
+
             let (Some(adapter), Some(source), Some(destination)) = (adapter, src_info, dst_info)
             else {
                 // The adapter, the source or the destination did not resolve (or a `ColorFill`, which

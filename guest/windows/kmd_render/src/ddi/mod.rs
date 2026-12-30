@@ -53,6 +53,7 @@ pub(crate) mod hwfq;
 mod lifecycle;
 pub(crate) mod mode_list;
 pub(crate) mod mirror_thread;
+pub(crate) mod native_blt;
 pub(crate) mod native_snap;
 pub(crate) mod sem_watch;
 pub(crate) mod onscanout;

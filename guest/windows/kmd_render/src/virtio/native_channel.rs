@@ -932,6 +932,11 @@ pub(crate) struct NativeQueue {
     ring_id: u32,
     ring_offset: u64,
     gp_put: SpinLock<u32>,
+    /// Where the channel must stop while Present copies are owed
+    /// (`helios_kmd_logic::native_blt::Holds`), and how many are. Both change only under
+    /// `gp_put`, which is taken first.
+    holds: SpinLock<helios_kmd_logic::native_blt::Holds<HOLDS>>,
+    held: AtomicU32,
     progress_fence_cpu: u64,
     /// Our own locked, non-paged view of the progress fence (see
     /// `lock_fence_view`) and its MDL; 0 when locking failed.
@@ -964,6 +969,9 @@ pub(crate) struct NativeQueue {
     history_range: [AtomicU64; helios_kmd_logic::native_snap::HISTORY],
     history_n: AtomicU32,
 }
+
+/// Present copies one queue may owe at once.
+const HOLDS: usize = 8;
 
 /// A native queue's last submission, for `ddi::pg_check` (`NativeQueue::check_view`).
 #[derive(Clone, Copy)]
@@ -1129,6 +1137,8 @@ impl NativeQueue {
             ring_id: backing.id,
             ring_offset: backing.offset,
             gp_put: SpinLock::new(0),
+            holds: SpinLock::new(helios_kmd_logic::native_blt::Holds::new()),
+            held: AtomicU32::new(0),
             progress_fence_cpu: progress_cpu,
             fence_view,
             fence_mdl,
@@ -1521,18 +1531,22 @@ impl NativeQueue {
         if ctl == 0 || doorbell == 0 || self.parts.token == 0 {
             return Err(NativeError::Transport);
         }
-        // SAFETY: the completed queue owns these live kernel views.  USERD is
-        // at 0x1000 of the control view and GP_PUT is four bytes at +0x8c.
-        unsafe {
-            write32(
-                ctl + cc::USERD_OFFSET + u64::from(cp::USERD_GP_PUT),
-                submit.new_gp_put,
-            )
-        };
-        full_barrier();
-        // SAFETY: NOTIFY_CHANNEL_PENDING is four bytes at +0x90 in the 64-KiB
-        // BLACKWELL_USERMODE_A mapping.  This is the RM-issued real token.
-        unsafe { write32(doorbell + u64::from(cp::DOORBELL_OFFSET), self.parts.token) };
+        // With a Present copy owed the channel stays where it is; `release_submissions`
+        // writes this GP_PUT later.
+        if self.held.load(Ordering::Relaxed) == 0 {
+            // SAFETY: the completed queue owns these live kernel views.  USERD is
+            // at 0x1000 of the control view and GP_PUT is four bytes at +0x8c.
+            unsafe {
+                write32(
+                    ctl + cc::USERD_OFFSET + u64::from(cp::USERD_GP_PUT),
+                    submit.new_gp_put,
+                )
+            };
+            full_barrier();
+            // SAFETY: NOTIFY_CHANNEL_PENDING is four bytes at +0x90 in the 64-KiB
+            // BLACKWELL_USERMODE_A mapping.  This is the RM-issued real token.
+            unsafe { write32(doorbell + u64::from(cp::DOORBELL_OFFSET), self.parts.token) };
+        }
         let n = self.history_n.load(Ordering::Relaxed);
         let i = n as usize % helios_kmd_logic::native_snap::HISTORY;
         self.history_fence[i].store(fence_id, Ordering::Relaxed);
@@ -1543,6 +1557,52 @@ impl NativeQueue {
         self.history_n.store(n.wrapping_add(1), Ordering::Release);
         *previous = submit.new_gp_put;
         Ok(())
+    }
+
+    /// Keep the submissions after this one off the channel until one more
+    /// [`Self::release_submissions`]. `false`: too many owed, or a dead queue. <= DISPATCH.
+    pub(crate) fn hold_submissions(&self) -> bool {
+        let put = self.gp_put.lock();
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut holds = self.holds.lock();
+        let held = holds.push(*put);
+        self.held.store(holds.len() as u32, Ordering::Relaxed);
+        held
+    }
+
+    /// The oldest hold is over: the channel may run up to the next one, or to the last
+    /// submission. <= DISPATCH.
+    pub(crate) fn release_submissions(&self) {
+        let put = self.gp_put.lock();
+        let (before, now) = {
+            let mut holds = self.holds.lock();
+            let before = holds.visible(*put);
+            let now = holds.pop(*put);
+            self.held.store(holds.len() as u32, Ordering::Relaxed);
+            (before, now)
+        };
+        // SAFETY: the adapter outlives its queues.
+        let current = unsafe { self.adapter.as_ref() }
+            .is_some_and(|adapter| adapter.nvrm_epoch_fast() == self.epoch);
+        let ctl = self.parts.ctl.va;
+        let doorbell = self.parts.usermode.va;
+        if before == now
+            || !current
+            || self.dead.load(Ordering::Acquire)
+            || ctl == 0
+            || doorbell == 0
+        {
+            return;
+        }
+        // The held pushes were written before their submissions.
+        full_barrier();
+        // SAFETY: as in `submit`, under the same lock.
+        unsafe { write32(ctl + cc::USERD_OFFSET + u64::from(cp::USERD_GP_PUT), now) };
+        full_barrier();
+        // SAFETY: as in `submit`.
+        unsafe { write32(doorbell + u64::from(cp::DOORBELL_OFFSET), self.parts.token) };
     }
 
     pub(crate) fn destroy(&mut self, passive: PassiveLevel) -> Result<(), NativeError> {

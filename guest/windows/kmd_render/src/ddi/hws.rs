@@ -463,6 +463,7 @@ pub(crate) fn publish_counters() {
     );
     publish_latency();
     crate::virtio::native_completion::publish_counters();
+    crate::ddi::native_blt::publish_counters();
 }
 
 /// The submit-to-signal histograms, by who saw the completion: `HwsLat{S,P,E}0..7`
@@ -695,6 +696,13 @@ fn settle(slot: &mut Slot, queue: &NativeQueue) -> (u64, bool) {
         PRESENT_DONE.fetch_add(1, Ordering::Relaxed);
         value = value.max(id);
     }
+    while let Some(token) = slot.kernel.start_copy(value) {
+        if !crate::ddi::native_blt::start(token) {
+            // It will not run: go on without it.
+            slot.kernel.finish_copy(token);
+            queue.release_submissions();
+        }
+    }
     let Some(due) = slot.kernel.take_due(value) else {
         return (value, false);
     };
@@ -705,9 +713,27 @@ fn settle(slot: &mut Slot, queue: &NativeQueue) -> (u64, bool) {
     (value, true)
 }
 
+/// The copy `token` of a Present on the queue `key` is over (`ddi::native_blt`'s thread): let
+/// the submissions behind it go and complete what waited for it. A queue destroyed meanwhile
+/// has no slot, and a new one at its address does not know the token. PASSIVE.
+pub(crate) fn finish_present_copy(adapter: &AdapterContext, key: usize, token: u32) {
+    {
+        let mut guard = REGISTRY.lock();
+        if let Some(slot) = guard.slots.iter_mut().find(|slot| slot.queue == key) {
+            if key != 0 && slot.kernel.finish_copy(token) {
+                // SAFETY: as in `poll_tick`.
+                let queue = unsafe { &*(slot.queue as *const NativeQueue) };
+                queue.release_submissions();
+            }
+        }
+    }
+    after_submit(adapter, key, None, 0);
+}
+
 /// A Present submission on a native queue (`Flags.Present`): the copy is the Present
-/// path's own, so the channel gets nothing and the submission's progress fence id is
-/// written by [`settle`] after the queue's earlier submissions. The id belongs to the fence
+/// path's own (`ddi::native_blt` between native surfaces), so the channel gets nothing and
+/// the submission's progress fence id is written by [`settle`] after the queue's earlier
+/// submissions (and that copy, if there is one). The id belongs to the fence
 /// at `fence_cpu` (`HwQueueProgressFenceCpuVa`), which is dxgkrnl's fence for kernel
 /// submissions, not the queue's progress fence (`present_fence`). <= DISPATCH.
 fn submit_present(adapter: &AdapterContext, queue: &NativeQueue, fence_id: u64, fence_cpu: u64) {
@@ -717,6 +743,7 @@ fn submit_present(adapter: &AdapterContext, queue: &NativeQueue, fence_id: u64, 
     if pf::own_fence(knob, fence_cpu, queue.progress_fence_cpu()) {
         PRESENT_OWN.fetch_add(1, Ordering::Relaxed);
         let viewed = queue.has_kernel_fence_view(fence_cpu);
+        let mut copy = crate::ddi::native_blt::take(key, fence_id);
         let mut queued = false;
         let mut node = 0u32;
         {
@@ -733,12 +760,24 @@ fn submit_present(adapter: &AdapterContext, queue: &NativeQueue, fence_id: u64, 
                     PRESENT_BUSY.fetch_add(1, Ordering::Relaxed);
                 }
                 if viewed {
-                    if !slot.kernel.push(fence_id, after) {
+                    // The copy goes behind the work before this Present, and the work after it
+                    // behind the copy.
+                    let with_copy = match copy {
+                        Some(token) if slot.kernel.has_room() && queue.hold_submissions() => {
+                            copy = None;
+                            slot.kernel.push_copy(fence_id, after, token)
+                        }
+                        _ => false,
+                    };
+                    if !with_copy && !slot.kernel.push(fence_id, after) {
                         PRESENT_MERGED.fetch_add(1, Ordering::Relaxed);
                     }
                     queued = true;
                 }
             }
+        }
+        if let Some(token) = copy {
+            crate::ddi::native_blt::give_up(token);
         }
         if queued {
             // No submission of the channel's to record; `settle` completes it when due.
@@ -1772,7 +1811,10 @@ pub unsafe extern "C" fn dxgkddi_destroy_hw_queue(h_hw_queue: IN_CONST_HANDLE) -
         .map_or(0, |queue| queue as *const NativeQueue as usize);
     let saved = if key != 0 {
         match unregister_queue(key) {
-            Ok(saved) => saved,
+            Ok(saved) => {
+                crate::ddi::native_blt::forget_queue(key);
+                saved
+            }
             // A recovery still uses the queue: it must not be freed now.
             Err(()) => {
                 crate::ddi::vk_fail::note(
@@ -2409,6 +2451,11 @@ pub unsafe extern "C" fn dxgkddi_signal_monitored_fence(
                 let locked = crate::irql::PassiveLevel::try_assume()
                     .is_some_and(|passive| queue.ensure_kernel_fence_view(passive, fence as u64));
                 if locked {
+                    crate::ddi::native_blt::file(
+                        context.token(),
+                        queue as *const NativeQueue as usize,
+                        args.MonitoredFenceValue,
+                    );
                     PRESENT_SMF.fetch_add(1, Ordering::Relaxed);
                     return STATUS_SUCCESS;
                 }

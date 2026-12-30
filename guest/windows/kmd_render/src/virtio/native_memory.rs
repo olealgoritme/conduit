@@ -3005,6 +3005,17 @@ pub fn scanout_imported(id: u32) -> Option<(u32, u64)> {
     Some((a.scanout_gem, client.epoch))
 }
 
+/// What `ddi::native_blt` decides a copy from. `None`: no such allocation, or a poisoned one.
+pub(crate) fn blt_side(id: u32) -> Option<helios_kmd_logic::native_blt::Side> {
+    let state = st();
+    let a = state.allocation(id).ok()?;
+    (!a.poisoned).then_some(helios_kmd_logic::native_blt::Side {
+        surface: a.surface,
+        size: a.size,
+        system: a.system_memory != 0,
+    })
+}
+
 /// The width and height of an allocation's 2D picture (DescribeAllocation).
 pub fn surface_extent(id: u32) -> Option<(u32, u32)> {
     let state = st();
@@ -5201,6 +5212,102 @@ pub fn gpu_paging(
         }
     }
 }
+
+/// Copy the first `bytes` (at most `pg_gpu::CHUNK_BYTES`) of native video-memory allocation
+/// `source` to the start of `destination` on the paging copy channel, and wait for it: a raw
+/// copy, right for surfaces of one layout (`native_blt::whole_copy`). The destination takes the
+/// place of the system pages of [`gpu_paging`], in the same window under the same locks.
+/// `Err`: a `fall` reason; nothing is pending on the GPU. PASSIVE.
+pub(crate) fn gpu_copy(
+    passive: PassiveLevel,
+    adapter: &AdapterContext,
+    source: u32,
+    destination: u32,
+    bytes: u64,
+) -> Result<(), u32> {
+    use super::native_channel::pg_channel;
+    if GPU_NOGO.load(Ordering::Relaxed) != 0 {
+        return Err(fall::NO_GO);
+    }
+    if bytes == 0 || bytes > pg_gpu::CHUNK_BYTES {
+        return Err(fall::SHAPE);
+    }
+    let op_guard = pg_channel::lock(passive, COPY_LOCK_MS).ok_or(fall::LOCK)?;
+    let guard = lock(passive, Kind::GpuPaging).map_err(|_| fall::LOCK)?;
+    let client = st().client().map_err(|_| fall::CLIENT)?;
+    let io = Io {
+        passive,
+        adapter,
+        client,
+    };
+    let space = ensure_pg_space(&io).map_err(|error| fall::SPACE | (error as u32) << 8)?;
+    drop(guard);
+    pg_channel::ensure(passive, adapter, &client, space.space, &op_guard)
+        .map_err(|error| fall::CHANNEL | (error as u32) << 8)?;
+
+    let guard = lock(passive, Kind::GpuPaging).map_err(|_| fall::LOCK)?;
+    if st().client.as_ref().map(|c| c.epoch) != Some(client.epoch) {
+        return Err(fall::CLIENT);
+    }
+    // Looked up under the mutex that destroys take, after the channel's bring-up.
+    let side = |id: u32| -> Result<(u32, pg_gpu::VidMap), u32> {
+        let state = st();
+        let a = state.allocation(id).map_err(|_| fall::ALLOCATION)?;
+        if a.poisoned {
+            return Err(fall::ALLOCATION);
+        }
+        if a.system_memory != 0 {
+            return Err(fall::SYSTEM_BACKED);
+        }
+        Ok((a.memory, pg_gpu::vid_map(0, bytes, a.size).ok_or(fall::SHAPE)?))
+    };
+    let (from, from_map) = side(source)?;
+    let (to, to_map) = side(destination)?;
+    let mapped = pg_map_chunk(&io, source, from, space, from_map, None)?;
+    let piece = nm::MappingPiece {
+        va: pg_gpu::SYS_WINDOW_VA,
+        memory_offset: to_map.map_offset,
+        len: to_map.map_len,
+    };
+    if let Err(error) = map_in_window(&io, to, space.sys, LOCAL_4K_MAP_FLAGS, piece) {
+        if pg_unmap_chunk(&io, from, space, &mapped).is_err() {
+            gpu_no_go(client.epoch, fall::UNMAP);
+        }
+        return Err(fall::SYS_MAP | (error as u32) << 8);
+    }
+    drop(guard);
+
+    let from_va = pg_gpu::VID_WINDOW_VA + from_map.delta;
+    let to_va = pg_gpu::SYS_WINDOW_VA + to_map.delta;
+    let ran = pg_channel::run(passive, adapter, &client, &op_guard, bytes, |p, first, sem, seq| {
+        pg_gpu::push(
+            p,
+            helios_kmd_logic::ce_present::Gen::Gb202,
+            first,
+            pg_gpu::Work::FromVideo,
+            from_va,
+            to_va,
+            bytes,
+            sem,
+            seq,
+        )
+    });
+
+    let Ok(_guard) = lock(passive, Kind::GpuPaging) else {
+        // The windows stay mapped: no later operation may use them.
+        gpu_no_go(client.epoch, fall::UNMAP);
+        return Err(fall::LOCK);
+    };
+    let to_unmapped = pg_unmap_one(&io, space.sys, to, pg_gpu::SYS_WINDOW_VA);
+    let from_unmapped = pg_unmap_chunk(&io, from, space, &mapped);
+    if to_unmapped.is_err() || from_unmapped.is_err() {
+        gpu_no_go(client.epoch, fall::UNMAP);
+    }
+    ran.map(|_| ()).map_err(|error| fall::RUN | (error as u32) << 8)
+}
+
+/// How long [`gpu_copy`] waits for the paging channel: a Present's queue waits with it.
+const COPY_LOCK_MS: u64 = 2_000;
 
 fn gpu_paging_inner(
     passive: PassiveLevel,

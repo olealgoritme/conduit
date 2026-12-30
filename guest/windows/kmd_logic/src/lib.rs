@@ -30,6 +30,7 @@ pub mod host_rm_version;
 pub mod hot_path;
 pub mod hws;
 pub mod hw_flip_queue;
+pub mod native_blt;
 pub mod native_channel;
 pub mod native_completion;
 pub mod native_hang;
