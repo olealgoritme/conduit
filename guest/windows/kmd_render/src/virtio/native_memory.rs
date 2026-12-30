@@ -789,6 +789,8 @@ struct Allocation {
     writeback: Option<Writeback>,
     /// The 2D picture the D3D record describes (`nm::d3d_surface`), if any.
     surface: Option<nm::D3dSurface>,
+    /// The record's pixel format (`nm::d3d_format`).
+    format: u32,
     /// The host GEM handle of this memory on the native scanout DRM file
     /// (`native_scanout`), 0 until the allocation is first shown.
     scanout_gem: u32,
@@ -814,6 +816,7 @@ impl Allocation {
             poisoned: self.poisoned,
             writeback: self.writeback,
             surface: self.surface,
+            format: self.format,
             scanout_gem: 0,
             huge: self.huge,
         }
@@ -1827,6 +1830,7 @@ pub fn create(
     // The picture fields are inputs; read them before the writeback below sets
     // +0xd0 (after which the record no longer reads as a D3D one).
     let surface = nm::d3d_surface(private_bytes);
+    let format = nm::d3d_format(private_bytes);
     let writeback = if nm::is_d3d_record(private_bytes) {
         let units = u32::try_from(private.size / nm::ALLOCATION_UNIT).unwrap_or(u32::MAX);
         match nm::d3d_writeback(private_bytes, units) {
@@ -1883,6 +1887,7 @@ pub fn create(
         poisoned: false,
         writeback: Some(writeback),
         surface,
+        format,
         scanout_gem: 0,
         huge,
     };
@@ -3063,6 +3068,7 @@ pub(crate) fn blt_side(id: u32) -> Option<helios_kmd_logic::native_blt::Side> {
         surface: a.surface,
         size: a.size,
         system: a.system_memory != 0,
+        format: a.format,
     })
 }
 
@@ -5263,8 +5269,21 @@ pub fn gpu_paging(
     }
 }
 
+/// Where [`gpu_copy`] writes.
+#[derive(Clone, Copy)]
+pub(crate) enum CopyTo<'a> {
+    /// The start of a native allocation, byte for byte.
+    Native(u32),
+    /// The rectangles of a window copy, into the system pages of the window's surface (resident
+    /// for the copy: the Present that names it has not completed).
+    Pages {
+        pfns: &'a [u64],
+        window: &'a helios_kmd_logic::native_blt::Window,
+    },
+}
+
 /// Copy the first `bytes` (at most `pg_gpu::CHUNK_BYTES`) of native video-memory allocation
-/// `source` to the start of `destination` on the paging copy channel, and wait for it: a raw
+/// `source` to `destination` on the paging copy channel, and wait for it: a raw
 /// copy, right for surfaces of one layout (`native_blt::whole_copy`). The destination takes the
 /// place of the system pages of [`gpu_paging`], in the same window under the same locks.
 /// `Err`: a `fall` reason; nothing is pending on the GPU. PASSIVE.
@@ -5272,7 +5291,7 @@ pub(crate) fn gpu_copy(
     passive: PassiveLevel,
     adapter: &AdapterContext,
     source: u32,
-    destination: u32,
+    destination: CopyTo<'_>,
     bytes: u64,
 ) -> Result<(), u32> {
     use super::native_channel::pg_channel;
@@ -5312,6 +5331,29 @@ pub(crate) fn gpu_copy(
         Ok((a.memory, pg_gpu::vid_map(0, bytes, a.size).ok_or(fall::SHAPE)?))
     };
     let (from, from_map) = side(source)?;
+    let gen = helios_kmd_logic::ce_present::Gen::Gb202;
+    let from_va = pg_gpu::VID_WINDOW_VA + from_map.delta;
+    let destination = match destination {
+        CopyTo::Native(id) => id,
+        CopyTo::Pages { pfns, window } => {
+            let pages = pg_gpu::sys_pages(0, window.bytes, pfns.len()).ok_or(fall::SHAPE)?;
+            let system = Some((GpuSystem { pfns, start: 0 }, pages));
+            let mapped = pg_map_chunk(&io, source, from, space, from_map, system)?;
+            drop(guard);
+            let ran = pg_channel::run(passive, adapter, &client, &op_guard, bytes, |p, first, sem, seq| {
+                pg_gpu::window_push(p, gen, first, (from_va, pg_gpu::SYS_WINDOW_VA), window, sem, seq)
+            });
+            let Ok(_guard) = lock(passive, Kind::GpuPaging) else {
+                // The windows stay mapped: no later operation may use them.
+                gpu_no_go(client.epoch, fall::UNMAP);
+                return Err(fall::LOCK);
+            };
+            if pg_unmap_chunk(&io, from, space, &mapped).is_err() {
+                gpu_no_go(client.epoch, fall::UNMAP);
+            }
+            return ran.map(|_| ()).map_err(|error| fall::RUN | (error as u32) << 8);
+        }
+    };
     let (to, to_map) = side(destination)?;
     let mapped = pg_map_chunk(&io, source, from, space, from_map, None)?;
     let piece = nm::MappingPiece {
@@ -5327,12 +5369,11 @@ pub(crate) fn gpu_copy(
     }
     drop(guard);
 
-    let from_va = pg_gpu::VID_WINDOW_VA + from_map.delta;
     let to_va = pg_gpu::SYS_WINDOW_VA + to_map.delta;
     let ran = pg_channel::run(passive, adapter, &client, &op_guard, bytes, |p, first, sem, seq| {
         pg_gpu::push(
             p,
-            helios_kmd_logic::ce_present::Gen::Gb202,
+            gen,
             first,
             pg_gpu::Work::FromVideo,
             from_va,

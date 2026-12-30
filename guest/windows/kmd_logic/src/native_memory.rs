@@ -884,12 +884,21 @@ pub struct D3dSurface {
 pub const SURFACE_WIDTH_AT: usize = 0x30;
 pub const SURFACE_HEIGHT_AT: usize = 0x34;
 pub const SURFACE_LOG2_Y_AT: usize = 0x128;
+pub const SURFACE_FORMAT_AT: usize = 0x28;
 pub const SURFACE_PITCH_GOBS_AT: usize = 0x130;
 pub const SURFACE_BLOCKS_Y_AT: usize = 0x134;
 const GOB_BYTES: u32 = 64;
 const GOB_ROWS: u32 = 8;
 /// The deepest 2D block a DRM modifier names (32 GOBs).
 const MAX_LOG2_GOBS_Y: u32 = 5;
+
+/// The pixel format code of a D3D allocation record (`+0x28`), 0 for any other record.
+pub fn d3d_format(bytes: &[u8]) -> u32 {
+    if !is_d3d_record(bytes) {
+        return 0;
+    }
+    get32(bytes, SURFACE_FORMAT_AT).unwrap_or(0)
+}
 
 pub fn d3d_surface(bytes: &[u8]) -> Option<D3dSurface> {
     if !is_d3d_record(bytes) {

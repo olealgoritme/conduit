@@ -14,6 +14,9 @@
 //! no format and no bytes per pixel, so a part of a surface, a scaled or a converted copy is
 //! refused with its [`Why`].
 //!
+//! [`window_copy`] is the windowed Present into a surface of Windows' own (pitch-linear, in system
+//! pages): the rectangles Windows names, unscaled, 32-bit formats only.
+//!
 //! # The order
 //!
 //! The copy runs when the queue's work submitted before the Present is done
@@ -24,6 +27,7 @@
 //! `DxgkDdiSignalMonitoredFence` (which knows the queue and the fence value; same thread, next
 //! call) to `DxgkDdiSubmitCommandToHwQueue` (its turn) in [`Table`].
 
+use crate::ce_present::{self as cp, Remap};
 use crate::native_memory::{d3d_surface_bytes, D3dSurface};
 
 /// `NvBltCopy` (REG_DWORD): 1 = copy, 0 = only classify and count. `NvBltCopyOn` = in force.
@@ -102,6 +106,8 @@ pub struct Side {
     pub size: u64,
     /// The bytes are VidMm's system pages, not video memory.
     pub system: bool,
+    /// The record's pixel format (`native_memory::d3d_format`), 0 = unknown.
+    pub format: u32,
 }
 
 /// What a Present asks for.
@@ -139,6 +145,12 @@ pub enum Why {
     Part = 8,
     /// The surface is larger than its memory, or than one mapping takes.
     Size = 9,
+    /// The two rectangles differ in size.
+    Scaled = 10,
+    /// More sub-rectangles than one copy takes ([`PARTS`]).
+    Parts = 11,
+    /// The destination is no surface this copies into.
+    Destination = 12,
 }
 
 /// The one power of two up to 16 bytes per pixel whose row, rounded up to 64 bytes, is the pitch.
@@ -189,6 +201,140 @@ pub fn whole_copy(
         return Err(Why::Size);
     }
     Ok(bytes)
+}
+
+/// The present flags that ask for more than a copy: ColorFill, SrcColorKey, DstColorKey,
+/// LinearToSrgb, Rotate, FlipStereo, FlipStereoTemporaryMono.
+const FLAGS_MORE: u32 = 0x3f2;
+
+/// Rectangles of one window copy: as many as one push slot holds (`pg_gpu::window_push`).
+pub const PARTS: usize = 4;
+
+/// One rectangle of a window copy, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    pub source: (u32, u32),
+    pub destination: (u32, u32),
+    pub size: (u32, u32),
+}
+
+/// A pitch-linear 32-bit destination in system pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Linear {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub dxgi_format: u32,
+}
+
+/// The copy of a frame into a window's surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub surface: D3dSurface,
+    pub pitch: u32,
+    /// Bytes of the destination, from its first page.
+    pub bytes: u64,
+    pub remap: Remap,
+    pub parts: [Part; PARTS],
+    pub count: usize,
+}
+
+/// The `DRM_FORMAT_*` of a D3D record's 32-bit colour format. The codes were read from the
+/// 610.88 UMD's records of textures that differ in format only.
+const fn fourcc(format: u32) -> Option<u32> {
+    cp::dst_fourcc_for_dxgi(match format {
+        0x07 => 87,
+        0x88 => 91,
+        0x09 => 88,
+        0x20 => 28,
+        0x59 => 29,
+        _ => return None,
+    })
+}
+
+const PIXEL_BYTES: u32 = 4;
+
+/// The rectangle `r` as (x, y, width, height), if it is not empty and inside `width` x `height`.
+fn inside(r: &Rect, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let (l, t) = (u32::try_from(r.left).ok()?, u32::try_from(r.top).ok()?);
+    let (right, bottom) = (u32::try_from(r.right).ok()?, u32::try_from(r.bottom).ok()?);
+    (l < right && t < bottom && right <= width && bottom <= height)
+        .then(|| (l, t, right - l, bottom - t))
+}
+
+/// The copy of a Present whose destination is a surface of Windows' own.
+/// `max`: the most source bytes one mapping takes.
+pub fn window_copy(
+    request: &Request<'_>,
+    source: &Side,
+    destination: &Linear,
+    max: u64,
+) -> Result<(u64, Window), Why> {
+    if request.flags & FLAG_BLT == 0 || request.flags & FLAGS_MORE != 0 {
+        return Err(Why::Flags);
+    }
+    if request.multipass != 0 {
+        return Err(Why::Multipass);
+    }
+    if source.system {
+        return Err(Why::System);
+    }
+    let surface = source.surface.ok_or(Why::NoSurface)?;
+    let from = fourcc(source.format).ok_or(Why::Pixel)?;
+    let to = cp::dst_fourcc_for_dxgi(destination.dxgi_format).ok_or(Why::Destination)?;
+    let remap = cp::remap_for(from, to).map_err(|_| Why::Pixel)?;
+    let row = u64::from(destination.width) * u64::from(PIXEL_BYTES);
+    if row > u64::from(destination.pitch) || destination.pitch % PIXEL_BYTES != 0 {
+        return Err(Why::Destination);
+    }
+    if u64::from(surface.width) * u64::from(PIXEL_BYTES) > u64::from(surface.pitch) {
+        return Err(Why::Pixel);
+    }
+    let bytes = d3d_surface_bytes(&surface);
+    if bytes == 0 || bytes > source.size || bytes > max {
+        return Err(Why::Size);
+    }
+    let s = inside(&request.source, surface.width, surface.height).ok_or(Why::Part)?;
+    let d = inside(&request.destination, destination.width, destination.height).ok_or(Why::Part)?;
+    if (s.2, s.3) != (d.2, d.3) {
+        return Err(Why::Scaled);
+    }
+    let mut parts = [Part::default(); PARTS];
+    let mut count = 0;
+    let whole = [request.destination];
+    let list = if request.sub_rects.is_empty() { &whole[..] } else { request.sub_rects };
+    for r in list {
+        // The part of it inside the destination rectangle.
+        let to = &request.destination;
+        let clipped = Rect {
+            left: r.left.max(to.left),
+            top: r.top.max(to.top),
+            right: r.right.min(to.right),
+            bottom: r.bottom.min(to.bottom),
+        };
+        let Some(c) = inside(&clipped, destination.width, destination.height) else {
+            continue;
+        };
+        let slot = parts.get_mut(count).ok_or(Why::Parts)?;
+        *slot = Part {
+            source: (s.0 + (c.0 - d.0), s.1 + (c.1 - d.1)),
+            destination: (c.0, c.1),
+            size: (c.2, c.3),
+        };
+        count += 1;
+    }
+    if count == 0 {
+        return Err(Why::Part);
+    }
+    let window = Window {
+        surface,
+        pitch: destination.pitch,
+        bytes: u64::from(destination.pitch) * u64::from(destination.height),
+        remap,
+        parts,
+        count,
+    };
+    Ok((bytes, window))
 }
 
 /// The GPFIFO positions a channel may not pass while Present copies are owed, oldest first.
@@ -250,12 +396,14 @@ impl<const N: usize> Default for Holds<N> {
     }
 }
 
-/// One copy: `bytes` from the start of native allocation `source` to that of `destination`.
+/// One copy: `bytes` from the start of native allocation `source` to that of `destination`; with
+/// `window`, its rectangles into the pages of the KMD's resource `destination` instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Blit {
     pub source: u32,
     pub destination: u32,
     pub bytes: u64,
+    pub window: Option<Window>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +443,7 @@ const FREE: Row = Row {
         source: 0,
         destination: 0,
         bytes: 0,
+        window: None,
     },
 };
 
@@ -447,7 +596,7 @@ impl<const N: usize> Default for Table<N> {
 }
 
 /// The counters `ddi/native_blt.rs` publishes (at most 14 characters).
-pub const COUNTERS: [&str; 16] = [
+pub const COUNTERS: [&str; 22] = [
     "NvBltCopyOn",
     "NvBltNoHandle",
     "NvBltNN",
@@ -464,6 +613,12 @@ pub const COUNTERS: [&str; 16] = [
     "NvBltFailWhy",
     "NvBltUs",
     "NvBltMaxUs",
+    "NvBltWin",
+    "NvBltWinWhy",
+    "NvBltWinWhyN",
+    "NvBltWinFl",
+    "NvBltWinFmt",
+    "NvBltWinDst",
 ];
 
 #[cfg(test)]
@@ -492,6 +647,7 @@ mod tests {
             surface: Some(surface),
             size: 0x64_0000,
             system: false,
+            format: 0x20,
         }
     }
 
@@ -577,6 +733,71 @@ mod tests {
         assert_eq!(whole_copy(&request(), (1, 2), &s, &s, 0x10_0000), Err(Why::Size));
     }
 
+    const WINDOW: Linear = Linear { width: 1616, height: 939, pitch: 6656, dxgi_format: 87 };
+
+    #[test]
+    fn a_frame_goes_into_its_window() {
+        // The client area of a window: 8 pixels in, 31 down.
+        let to = Rect { left: 8, top: 31, right: 1608, bottom: 931 };
+        let r = Request { destination: to, ..request() };
+        let (bytes, w) = window_copy(&r, &side(HD), &WINDOW, MAX).unwrap();
+        assert_eq!(bytes, 6400 * 1024);
+        assert_eq!((w.pitch, w.bytes, w.count), (6656, 6656 * 939, 1));
+        assert_eq!(w.remap, Remap::SwapRb);
+        let whole = Part { source: (0, 0), destination: (8, 31), size: (1600, 900) };
+        assert_eq!(w.parts[0], whole);
+        // Visible parts: clipped to the destination, an outside one dropped.
+        let subs = [
+            Rect { left: 0, top: 0, right: 108, bottom: 131 },
+            Rect { left: 0, top: 0, right: 8, bottom: 31 },
+            Rect { left: 1000, top: 500, right: 1616, bottom: 939 },
+        ];
+        let r = Request { sub_rects: &subs, ..r };
+        let (_, w) = window_copy(&r, &side(HD), &WINDOW, MAX).unwrap();
+        assert_eq!(w.count, 2);
+        assert_eq!(w.parts[0], Part { source: (0, 0), destination: (8, 31), size: (100, 100) });
+        assert_eq!(w.parts[1], Part { source: (992, 469), destination: (1000, 500), size: (608, 431) });
+    }
+
+    #[test]
+    fn window_formats_keep_their_colours() {
+        let of = |format, dxgi_format| {
+            let s = Side { format, ..side(HD) };
+            window_copy(&request(), &s, &Linear { dxgi_format, ..WINDOW }, MAX).map(|(_, w)| w.remap)
+        };
+        assert_eq!(of(0x07, 87), Ok(Remap::None));
+        assert_eq!(of(0x88, 87), Ok(Remap::None));
+        assert_eq!(of(0x20, 87), Ok(Remap::SwapRb));
+        assert_eq!(of(0x59, 87), Ok(Remap::SwapRb));
+        assert!(matches!(of(0x09, 87), Ok(Remap::Select(_))));
+        assert_eq!(of(0x36, 87), Err(Why::Pixel)); // R10G10B10A2
+        assert_eq!(of(0x29, 87), Err(Why::Pixel)); // R16G16B16A16_FLOAT
+        assert_eq!(of(0x20, 24), Err(Why::Destination));
+    }
+
+    #[test]
+    fn window_copies_it_cannot_do_are_refused() {
+        let go = |r: &Request<'_>, s: Side, d: Linear| window_copy(r, &s, &d, MAX).map(|_| ());
+        let s = side(HD);
+        assert_eq!(go(&request(), s, WINDOW), Ok(()));
+        for bit in [1, 4, 5, 6, 7, 8, 9] {
+            let r = Request { flags: 1 | 1 << bit, ..request() };
+            assert_eq!(go(&r, s, WINDOW), Err(Why::Flags));
+        }
+        assert_eq!(go(&Request { multipass: 1, ..request() }, s, WINDOW), Err(Why::Multipass));
+        assert_eq!(go(&request(), Side { system: true, ..s }, WINDOW), Err(Why::System));
+        assert_eq!(go(&request(), Side { surface: None, ..s }, WINDOW), Err(Why::NoSurface));
+        assert_eq!(go(&request(), Side { size: 0x1000, ..s }, WINDOW), Err(Why::Size));
+        assert_eq!(go(&request(), s, Linear { width: 1599, ..WINDOW }), Err(Why::Part));
+        assert_eq!(go(&request(), s, Linear { pitch: 6400, ..WINDOW }), Err(Why::Destination));
+        let half = Rect { right: 800, bottom: 450, ..WHOLE };
+        assert_eq!(go(&Request { destination: half, ..request() }, s, WINDOW), Err(Why::Scaled));
+        let many = [half; PARTS + 1];
+        assert_eq!(go(&Request { sub_rects: &many, ..request() }, s, WINDOW), Err(Why::Parts));
+        let outside = [Rect { left: 1600, right: 1616, ..WHOLE }];
+        assert_eq!(go(&Request { sub_rects: &outside, ..request() }, s, WINDOW), Err(Why::Part));
+    }
+
     #[test]
     fn a_pitch_that_fits_two_pixel_sizes_is_refused() {
         // 16 texels are one GOB at 1, 2 and 4 bytes.
@@ -606,8 +827,8 @@ mod tests {
         assert_eq!(h.len(), 3);
     }
 
-    const A: Blit = Blit { source: 1, destination: 2, bytes: 64 };
-    const B: Blit = Blit { source: 3, destination: 2, bytes: 64 };
+    const A: Blit = Blit { source: 1, destination: 2, bytes: 64, window: None };
+    const B: Blit = Blit { source: 3, destination: 2, bytes: 64, window: None };
 
     #[test]
     fn a_copy_goes_from_its_present_to_its_submission() {

@@ -1,5 +1,5 @@
 //! Blt Presents on NVIDIA (native) contexts: what the two sides are, and the copy between two
-//! native surfaces (`NvBltCopy`, default 1). The rules are `helios_kmd_logic::native_blt`'s.
+//! native surfaces or into a window surface of Windows' own (`NvBltCopy`, default 1). The rules are `helios_kmd_logic::native_blt`'s.
 //!
 //! The way of a copy:
 //!
@@ -25,11 +25,16 @@
 //! `NvBltOk` could be copied, `NvBltWhyN` not, `NvBltWhy` the last `native_blt::Why`. With the
 //! knob on: `NvBltStash` left for a submission, `NvBltLost` no room or no thread, `NvBltDone`
 //! copied, `NvBltFail` / `NvBltFailWhy` given up (`native_memory::fall`), `NvBltUs` /
-//! `NvBltMaxUs` the time of the copies (map, copy, unmap).
+//! `NvBltMaxUs` the time of the copies (map, copy, unmap). Into window surfaces: `NvBltWin` could
+//! be copied, `NvBltWinWhyN` not, `NvBltWinWhy` the last reason; `NvBltWinFl` the last present
+//! flags, `NvBltWinFmt` the source record's format << 16 | the destination's DXGI format,
+//! `NvBltWinDst` the destination's width << 16 | height.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use alloc::vec::Vec;
 
 use helios_kmd_logic::native_blt::{self as logic, Blit, Class, Rect, Request, Table};
 use wdk_sys::ntddk::{KeInitializeEvent, KeSetEvent, KeWaitForSingleObject, PsTerminateSystemThread};
@@ -53,6 +58,15 @@ static FAIL_WHY: AtomicU32 = AtomicU32::new(0);
 static US: AtomicU32 = AtomicU32::new(0);
 static MAX_US: AtomicU32 = AtomicU32::new(0);
 
+static WIN: AtomicU32 = AtomicU32::new(0);
+static WIN_WHY: AtomicU32 = AtomicU32::new(0);
+static WIN_WHY_N: AtomicU32 = AtomicU32::new(0);
+static WIN_FLAGS: AtomicU32 = AtomicU32::new(0);
+static WIN_FORMATS: AtomicU32 = AtomicU32::new(0);
+static WIN_SIZE: AtomicU32 = AtomicU32::new(0);
+
+/// `NvBltFailWhy` of a window copy whose surface has a page not in the aperture now.
+const WHY_NO_PAGES: u32 = 0xfe;
 /// `NvBltFailWhy` of a copy given up because the thread is stopping or gone.
 const WHY_NO_THREAD: u32 = 0xff;
 
@@ -120,7 +134,7 @@ pub(crate) unsafe fn note_present(
     let ids = (native(handles.0), native(handles.1));
     let class = logic::classify(handles, ids);
     CLASSES[class as usize].fetch_add(1, Ordering::Relaxed);
-    if class != Class::BothNative {
+    if class != Class::BothNative && class != Class::ToHelios {
         return;
     }
     let mut subs = [Rect::default(); SUB_RECTS];
@@ -146,45 +160,104 @@ pub(crate) unsafe fn note_present(
         destination: rect(to.left, to.top, to.right, to.bottom),
         sub_rects: &subs[..count],
     };
+    let blit = if class == Class::ToHelios {
+        // SAFETY: as `native` above.
+        let info = unsafe {
+            crate::ddi::create_allocation::present_alloc_info(
+                Some(adapter),
+                handles.1 as usize as HANDLE,
+            )
+        };
+        match window_blit(&request, ids.0, info) {
+            Ok(blit) => {
+                WIN.fetch_add(1, Ordering::Relaxed);
+                blit
+            }
+            Err(why) => {
+                WIN_WHY.store(why as u32, Ordering::Relaxed);
+                WIN_WHY_N.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    } else {
+        match native_blit(&request, ids) {
+            Ok(blit) => {
+                OK.fetch_add(1, Ordering::Relaxed);
+                blit
+            }
+            Err(why) => {
+                WHY.store(why as u32, Ordering::Relaxed);
+                WHY_N.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    };
+    if !copying {
+        return;
+    }
+    // SAFETY: PASSIVE_LEVEL (DxgkDdiPresent); `stop` joins the thread before the adapter goes.
+    unsafe { ensure_started(adapter) };
+    let stashed = running() && TABLE.lock().stash(context.token(), blit);
+    let counter = if stashed { &STASHED } else { &LOST };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The copy between two native surfaces.
+fn native_blit(request: &Request<'_>, ids: (u32, u32)) -> Result<Blit, logic::Why> {
     let sides = (
         crate::virtio::native_memory::blt_side(ids.0),
         crate::virtio::native_memory::blt_side(ids.1),
     );
-    let verdict = match sides {
+    let bytes = match sides {
         (Some(source), Some(destination)) => logic::whole_copy(
-            &request,
+            request,
             ids,
             &source,
             &destination,
             helios_kmd_logic::pg_gpu::CHUNK_BYTES,
         ),
         _ => Err(logic::Why::NoSurface),
-    };
-    let bytes = match verdict {
-        Ok(bytes) => bytes,
-        Err(why) => {
-            WHY.store(why as u32, Ordering::Relaxed);
-            WHY_N.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-    OK.fetch_add(1, Ordering::Relaxed);
-    if !copying {
-        return;
+    }?;
+    Ok(Blit {
+        source: ids.0,
+        destination: ids.1,
+        bytes,
+        window: None,
+    })
+}
+
+/// The copy of native surface `source` into a window surface of Windows' own.
+fn window_blit(
+    request: &Request<'_>,
+    source: u32,
+    destination: Option<crate::ddi::create_allocation::PresentAllocInfo>,
+) -> Result<Blit, logic::Why> {
+    let to = destination.ok_or(logic::Why::Destination)?;
+    let from = crate::virtio::native_memory::blt_side(source).ok_or(logic::Why::NoSurface)?;
+    let dxgi_format = to.resolved_dxgi_format().unwrap_or(0);
+    WIN_FLAGS.store(request.flags, Ordering::Relaxed);
+    WIN_FORMATS.store(from.format << 16 | dxgi_format & 0xffff, Ordering::Relaxed);
+    WIN_SIZE.store(to.width << 16 | to.height & 0xffff, Ordering::Relaxed);
+    if to.plane_offset != 0 || !crate::ddi::aperture_pages::tracked(to.resource_id) {
+        return Err(logic::Why::Destination);
     }
-    // SAFETY: PASSIVE_LEVEL (DxgkDdiPresent); `stop` joins the thread before the adapter goes.
-    unsafe { ensure_started(adapter) };
-    let stashed = running()
-        && TABLE.lock().stash(
-            context.token(),
-            Blit {
-                source: ids.0,
-                destination: ids.1,
-                bytes,
-            },
-        );
-    let counter = if stashed { &STASHED } else { &LOST };
-    counter.fetch_add(1, Ordering::Relaxed);
+    let (bytes, window) = logic::window_copy(
+        request,
+        &from,
+        &logic::Linear {
+            width: to.width,
+            height: to.height,
+            pitch: to.pitch,
+            dxgi_format,
+        },
+        helios_kmd_logic::pg_gpu::CHUNK_BYTES,
+    )?;
+    Ok(Blit {
+        source,
+        destination: to.resource_id,
+        bytes,
+        window: Some(window),
+    })
 }
 
 /// The fence request of `context`'s Present: its submission will be `value` on `queue`.
@@ -223,8 +296,32 @@ pub(crate) fn forget_queue(queue: usize) {
     TABLE.lock().forget_queue(queue);
 }
 
+/// One copy, to its end. `Err`: `native_memory::fall`, or [`WHY_NO_PAGES`].
+fn run(
+    passive: PassiveLevel,
+    adapter: &AdapterContext,
+    copy: &Blit,
+    pfns: &mut Vec<u64>,
+) -> Result<(), u32> {
+    use crate::virtio::native_memory::{gpu_copy, CopyTo};
+    let to = match &copy.window {
+        None => CopyTo::Native(copy.destination),
+        Some(window) => {
+            let count = window.bytes.div_ceil(4096) as usize;
+            pfns.clear();
+            // Reserved here: `pages` appends under a spinlock.
+            pfns.try_reserve(count).map_err(|_| WHY_NO_PAGES)?;
+            crate::ddi::aperture_pages::pages(copy.destination, count, pfns).ok_or(WHY_NO_PAGES)?;
+            CopyTo::Pages { pfns, window }
+        }
+    };
+    gpu_copy(passive, adapter, copy.source, to, copy.bytes)
+}
+
 /// Run the copies that are ready. PASSIVE (this module's thread).
 fn service(passive: PassiveLevel, adapter: &AdapterContext) {
+    // The page list of a window copy, kept between copies.
+    let mut pfns = Vec::new();
     loop {
         // A statement of its own: the lock is not held while the copy runs.
         let next = TABLE.lock().next_ready();
@@ -235,13 +332,7 @@ fn service(passive: PassiveLevel, adapter: &AdapterContext) {
         let result = if stopping() {
             Err(WHY_NO_THREAD)
         } else {
-            crate::virtio::native_memory::gpu_copy(
-                passive,
-                adapter,
-                job.copy.source,
-                job.copy.destination,
-                job.copy.bytes,
-            )
+            run(passive, adapter, &job.copy, &mut pfns)
         };
         let took = crate::adapter::foreign_scanout::now_100ns().saturating_sub(began) / 10;
         let us = u32::try_from(took).unwrap_or(u32::MAX);
@@ -281,6 +372,12 @@ pub(crate) fn publish_counters() {
     rec(b"NvBltFailWhy", r(&FAIL_WHY));
     rec(b"NvBltUs", r(&US));
     rec(b"NvBltMaxUs", r(&MAX_US));
+    rec(b"NvBltWin", r(&WIN));
+    rec(b"NvBltWinWhy", r(&WIN_WHY));
+    rec(b"NvBltWinWhyN", r(&WIN_WHY_N));
+    rec(b"NvBltWinFl", r(&WIN_FLAGS));
+    rec(b"NvBltWinFmt", r(&WIN_FORMATS));
+    rec(b"NvBltWinDst", r(&WIN_SIZE));
 }
 
 // ── the thread ───────────────────────────────────────────────────────────────────────────────

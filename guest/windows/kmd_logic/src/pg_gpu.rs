@@ -186,6 +186,48 @@ pub fn fill(p: &mut Push<'_>, dst: u64, len: u64, pattern: u32) -> Result<(), Pu
     p.method(cp::SUBC_CE, cp::CE_LAUNCH_DMA, &[LAUNCH_FILL])
 }
 
+/// The push of one window copy (`native_blt::window_copy`): the frame's surface mapped at
+/// `src_va`, the window's first page at `dst_va`.
+pub fn window_push(
+    p: &mut Push<'_>,
+    gen: Gen,
+    first: bool,
+    (src_va, dst_va): (u64, u64),
+    w: &crate::native_blt::Window,
+    semaphore_va: u64,
+    seq: u64,
+) -> Result<(), PushError> {
+    if first {
+        cp::set_object(p, gen)?;
+    }
+    for part in w.parts.iter().take(w.count) {
+        let at = u64::from(part.destination.1) * u64::from(w.pitch) + u64::from(part.destination.0) * 4;
+        cp::copy(
+            p,
+            gen,
+            &cp::CopyRect {
+                src_va,
+                dst_va: dst_va + at,
+                src_pitch: w.surface.pitch,
+                dst_pitch: w.pitch,
+                line_bytes: part.size.0 * 4,
+                lines: part.size.1,
+                layout: cp::SurfaceLayout::BlockLinear {
+                    block_height_log2: w.surface.log2_gobs_y,
+                    element_bytes: 4,
+                    image_height: w.surface.height,
+                    origin_x_bytes: part.source.0 * 4,
+                    origin_y: part.source.1,
+                },
+                dst_layout: cp::SurfaceLayout::Pitch,
+                remap: w.remap,
+                stamp: None,
+            },
+        )?;
+    }
+    release(p, semaphore_va, seq)
+}
+
 /// One chunk's push: `SET_OBJECT` on the channel's first push, the work between the video
 /// window at `vid_va` and the system window at `sys_va`, then the release of `seq` at
 /// `semaphore_va` with WFI (the release waits for the copy engine to be idle).
@@ -746,5 +788,26 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn the_largest_window_push_fits_a_slot() {
+        use crate::native_blt::{Part, Window, PARTS};
+        let part = Part { source: (8, 16), destination: (8, 31), size: (100, 50) };
+        let w = Window {
+            surface: crate::native_memory::D3dSurface { width: 1600, height: 900, log2_gobs_y: 4, pitch: 6400 },
+            pitch: 6656,
+            bytes: 6656 * 939,
+            remap: cp::Remap::Select(cp::Selector::SWAP_RB.with_alpha_one()),
+            parts: [part; PARTS],
+            count: PARTS,
+        };
+        let mut buf = [0u32; ring::PUSH_SLOT_BYTES as usize / 4];
+        let mut p = Push::new(&mut buf);
+        let at = (VID_WINDOW_VA, SYS_WINDOW_VA);
+        assert_eq!(window_push(&mut p, Gen::Gb202, true, at, &w, 0x1000, 1), Ok(()));
+        // The destination of a rectangle is its first pixel; the source is the image's base.
+        let to = (SYS_WINDOW_VA + 31 * 6656 + 32) as u32;
+        assert_eq!(p.words().iter().filter(|&&x| x == to).count(), PARTS);
     }
 }

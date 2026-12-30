@@ -3257,6 +3257,15 @@ unsafe fn build_paging_buffer_inner(
     if let Some(status) = unsafe { native_paging_operation(adapter, &operation, note) } {
         return status;
     }
+    // The system pages of the aperture surfaces the KMD reads or writes itself (spinlock only).
+    if let PagingOperation::UpdatePageTable(update) = operation {
+        // SAFETY: dxgkrnl's live operation.
+        unsafe {
+            if let Some(a) = paging_alloc_info(adapter, update.hAllocation) {
+                crate::ddi::aperture_pages::note_update(a.resource_id, update);
+            }
+        }
+    }
     let Some(bar) = adapter.bar_segment() else {
         note.result = dl::paging_result::NO_BAR;
         return STATUS_SUCCESS; // BAR segment inactive → pure null engine
@@ -3267,11 +3276,6 @@ unsafe fn build_paging_buffer_inner(
     // Placement harvest is DISPATCH-safe (atomic store only) — no IRQL gate.
     if let PagingOperation::UpdatePageTable(update) = operation {
         let alloc_info = unsafe { paging_alloc_info(adapter, update.hAllocation) };
-        // `RvOff` 0x4000: the system pages of CDD's aperture GDI surfaces (spinlock only).
-        if let Some(a) = alloc_info.as_ref() {
-            // SAFETY: dxgkrnl's live operation.
-            unsafe { crate::ddi::aperture_pages::note_update(a.resource_id, update) };
-        }
         let track_system_pages = alloc_info.is_some_and(|alloc| alloc.bar_eligible);
         // Preserve the exact leaf mapping before retiring the page-table update.
         // Every update clears its Windows-supplied VA range first, including
