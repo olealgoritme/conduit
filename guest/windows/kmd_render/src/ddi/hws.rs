@@ -465,6 +465,7 @@ pub(crate) fn publish_counters() {
     publish_latency();
     crate::virtio::native_completion::publish_counters();
     crate::ddi::native_blt::publish_counters();
+    crate::ddi::nv_gdi::publish_counters();
 }
 
 /// The submit-to-signal histograms, by who saw the completion: `HwsLat{S,P,E}0..7`

@@ -791,6 +791,8 @@ struct Allocation {
     surface: Option<nm::D3dSurface>,
     /// The record's pixel format (`nm::d3d_format`).
     format: u32,
+    /// The KMD described it (`helios_kmd_logic::nv_gdi::record`): a GDI surface, never compressed.
+    gdi: bool,
     /// The host GEM handle of this memory on the native scanout DRM file
     /// (`native_scanout`), 0 until the allocation is first shown.
     scanout_gem: u32,
@@ -817,6 +819,7 @@ impl Allocation {
             writeback: self.writeback,
             surface: self.surface,
             format: self.format,
+            gdi: self.gdi,
             scanout_gem: 0,
             huge: self.huge,
         }
@@ -874,6 +877,8 @@ struct State {
     pg_space: Option<PgSpace>,
     /// The window copies' mappings in that space, by slot (`map_kept`).
     kept: [Option<Kept>; pg_gpu::KEPT_SLOTS],
+    /// The mappings of the surfaces GDI commands use (`NvGdi`, [`rects`]).
+    held: Held,
     /// What is mapped through the CPU host aperture.
     aperture: aperture::Aperture,
 }
@@ -894,6 +899,7 @@ impl State {
             next_handle: FIRST_DYNAMIC_HANDLE,
             pg_space: None,
             kept: [const { None }; pg_gpu::KEPT_SLOTS],
+            held: Held::new(),
             aperture: aperture::Aperture::new(),
         }
     }
@@ -1202,6 +1208,7 @@ pub fn install_client(
         state.index_broken = false;
         state.pg_space = None;
         state.kept = [const { None }; pg_gpu::KEPT_SLOTS];
+        state.held = Held::new();
         state
             .spaces
             .try_reserve_exact(1)
@@ -1835,7 +1842,14 @@ pub fn create(
     // +0xd0 (after which the record no longer reads as a D3D one).
     let surface = nm::d3d_surface(private_bytes);
     let format = nm::d3d_format(private_bytes);
-    let writeback = if nm::is_d3d_record(private_bytes) {
+    let gdi = if crate::ddi::nv_gdi::on() {
+        helios_kmd_logic::nv_gdi::writeback(private_bytes, id)
+    } else {
+        None
+    };
+    let writeback = if let Some(fields) = gdi {
+        Writeback::D3d(fields)
+    } else if nm::is_d3d_record(private_bytes) {
         let units = u32::try_from(private.size / nm::ALLOCATION_UNIT).unwrap_or(u32::MAX);
         match nm::d3d_writeback(private_bytes, units) {
             Some(fields) => Writeback::D3d(fields),
@@ -1892,6 +1906,7 @@ pub fn create(
         writeback: Some(writeback),
         surface,
         format,
+        gdi: gdi.is_some(),
         scanout_gem: 0,
         huge,
     };
@@ -3074,6 +3089,11 @@ pub(crate) fn blt_side(id: u32) -> Option<helios_kmd_logic::native_blt::Side> {
         system: a.system_memory != 0,
         format: a.format,
     })
+}
+
+/// Whether native allocation `id` is a GDI surface the KMD described (`ddi::nv_gdi`).
+pub(crate) fn is_gdi(id: u32) -> bool {
+    st().allocation(id).is_ok_and(|a| a.gdi && !a.poisoned)
 }
 
 /// The width and height of an allocation's 2D picture (DescribeAllocation).
@@ -4970,6 +4990,9 @@ pub(crate) struct PgSpace {
     /// The windows of the kept window-copy mappings (`map_kept`).
     kept_source: u32,
     kept_pages: u32,
+    /// The windows of [`rects`]'s mappings; 0 without `NvGdi`.
+    held_video: u32,
+    held_pages: u32,
 }
 
 /// Where a chunk is mapped: the video memory's window and address, the system pages'.
@@ -5127,14 +5150,25 @@ fn ensure_pg_space(io: &Io<'_>) -> Result<PgSpace, Error> {
     }
     let space = st().mint()?;
     io.rm_alloc(nd::H_DEVICE, space, cc::FERMI_VASPACE_A, &cc::vaspace_params_vidmm())?;
-    let mut made = PgSpace { space, vid: 0, sys: 0, kept_source: 0, kept_pages: 0 };
+    let mut made = PgSpace {
+        space,
+        vid: 0,
+        sys: 0,
+        kept_source: 0,
+        kept_pages: 0,
+        held_video: 0,
+        held_pages: 0,
+    };
     let windows = [
         (pg_gpu::VID_WINDOW_VA, pg_gpu::VID_WINDOW_BYTES),
         (pg_gpu::SYS_WINDOW_VA, pg_gpu::SYS_WINDOW_BYTES),
         (pg_gpu::KEPT_SOURCE_VA, pg_gpu::KEPT_WINDOW_BYTES),
         (pg_gpu::KEPT_PAGES_VA, pg_gpu::KEPT_WINDOW_BYTES),
+        (pg_gpu::HELD_VIDEO_VA, pg_gpu::HELD_VIDEO_SLOTS as u64 * pg_gpu::HELD_SLOT_BYTES),
+        (pg_gpu::HELD_PAGES_VA, pg_gpu::HELD_PAGES_SLOTS as u64 * pg_gpu::HELD_SLOT_BYTES),
     ];
-    for (i, (va, len)) in windows.into_iter().enumerate() {
+    let wanted = if crate::ddi::nv_gdi::on() { windows.len() } else { 4 };
+    for (i, (va, len)) in windows.into_iter().take(wanted).enumerate() {
         let minted = st().mint();
         let window = match minted {
             Ok(w) => w,
@@ -5153,7 +5187,9 @@ fn ensure_pg_space(io: &Io<'_>) -> Result<PgSpace, Error> {
             0 => made.vid = window,
             1 => made.sys = window,
             2 => made.kept_source = window,
-            _ => made.kept_pages = window,
+            3 => made.kept_pages = window,
+            4 => made.held_video = window,
+            _ => made.held_pages = window,
         }
     }
     st().pg_space = Some(made);
@@ -5444,7 +5480,360 @@ pub(crate) fn drop_kept_pages(passive: PassiveLevel, adapter: &AdapterContext, r
     let Ok(client) = st().client() else {
         return;
     };
-    drop_kept_of(&Io { passive, adapter, client }, 0, resource);
+    let io = Io { passive, adapter, client };
+    drop_kept_of(&io, 0, resource);
+    drop_held_pages_of(&io, resource);
+}
+
+// ── `NvGdi`: rectangles between native surfaces and system surfaces ──────────────────────────
+//
+// `NvGdiMaps` mappings made, `NvGdiUs` / `NvGdiMaxUs` the time of [`rects`], sum and longest call.
+
+static RECTS_MAPS: AtomicU32 = AtomicU32::new(0);
+static RECTS_US: AtomicU32 = AtomicU32::new(0);
+static RECTS_MAX_US: AtomicU32 = AtomicU32::new(0);
+
+/// (mappings made, microseconds of [`rects`], its longest call).
+pub(crate) fn rects_counters() -> (u32, u32, u32) {
+    let r = |c: &AtomicU32| c.load(Ordering::Relaxed);
+    (r(&RECTS_MAPS), r(&RECTS_US), r(&RECTS_MAX_US))
+}
+
+/// A native allocation mapped whole, until it goes or its slot is needed.
+struct HeldVideo {
+    id: u32,
+    memory: u32,
+    /// Its first byte, counted from the slot's address.
+    delta: u64,
+    used: u32,
+}
+
+/// A system surface's pages, mapped until they change, the surface goes or its slot is needed.
+struct HeldPages {
+    resource: u32,
+    pfns: Vec<u64>,
+    desc: u32,
+    used: u32,
+}
+
+/// [`rects`]'s mappings in the paging space, by slot.
+struct Held {
+    video: [Option<HeldVideo>; pg_gpu::HELD_VIDEO_SLOTS],
+    pages: [Option<HeldPages>; pg_gpu::HELD_PAGES_SLOTS],
+}
+
+impl Held {
+    const fn new() -> Self {
+        Self {
+            video: [const { None }; pg_gpu::HELD_VIDEO_SLOTS],
+            pages: [const { None }; pg_gpu::HELD_PAGES_SLOTS],
+        }
+    }
+}
+
+const fn held_va(base: u64, slot: usize) -> u64 {
+    base + slot as u64 * pg_gpu::HELD_SLOT_BYTES
+}
+
+/// The owner of the descriptors over system surface `resource`'s pages (`DescTable`): native
+/// allocation ids are far below.
+const fn held_owner(resource: u32) -> u32 {
+    1 << 31 | resource
+}
+
+/// A free slot of `slots`, else the least recently used one, never `keep`. `ages`: `None` = free.
+fn slot_for(ages: impl Iterator<Item = Option<u32>>, now: u32, keep: Option<usize>) -> usize {
+    ages.enumerate()
+        .filter(|(i, _)| Some(*i) != keep)
+        .max_by_key(|(_, used)| used.map_or(u64::MAX, |u| u64::from(now.wrapping_sub(u))))
+        .map_or(0, |(i, _)| i)
+}
+
+/// Empty a slot. `Err`: it could not be emptied (the path is off). Under the mutex.
+fn drop_video_slot(io: &Io<'_>, slot: usize) -> Result<(), u32> {
+    let (held, space) = {
+        let mut state = st();
+        (state.held.video[slot].take(), state.pg_space)
+    };
+    let (Some(held), Some(space)) = (held, space) else {
+        return Ok(());
+    };
+    pg_unmap_one(io, space.held_video, held.memory, held_va(pg_gpu::HELD_VIDEO_VA, slot)).map_err(|_| {
+        gpu_no_go(io.client.epoch, fall::UNMAP);
+        fall::UNMAP
+    })
+}
+
+/// As [`drop_video_slot`], for system pages.
+fn drop_pages_slot(io: &Io<'_>, slot: usize) -> Result<(), u32> {
+    let (held, space) = {
+        let mut state = st();
+        (state.held.pages[slot].take(), state.pg_space)
+    };
+    let (Some(held), Some(space)) = (held, space) else {
+        return Ok(());
+    };
+    pg_unmap_one(io, space.held_pages, held.desc, held_va(pg_gpu::HELD_PAGES_VA, slot)).map_err(|_| {
+        gpu_no_go(io.client.epoch, fall::UNMAP);
+        fall::UNMAP
+    })?;
+    // A descriptor that stays allocated maps nothing.
+    let _ = release_desc(io, held.desc);
+    Ok(())
+}
+
+/// Native allocation `id` is being destroyed. Under the mutex.
+fn drop_held_video(io: &Io<'_>, id: u32) {
+    for slot in 0..pg_gpu::HELD_VIDEO_SLOTS {
+        let named = st().held.video[slot].as_ref().is_some_and(|h| h.id == id);
+        if named {
+            let _ = drop_video_slot(io, slot);
+        }
+    }
+}
+
+/// System surface `resource`'s pages are no longer its own. `false`: one may still be mapped.
+/// Under the mutex.
+fn drop_held_pages_of(io: &Io<'_>, resource: u32) -> bool {
+    let mut gone = true;
+    let mut any = false;
+    for slot in 0..pg_gpu::HELD_PAGES_SLOTS {
+        let named = st().held.pages[slot].as_ref().is_some_and(|h| h.resource == resource);
+        if named {
+            any = true;
+            gone &= drop_pages_slot(io, slot).is_ok();
+        }
+    }
+    if any {
+        drop_idle_descs_of(io, held_owner(resource));
+    }
+    gone
+}
+
+/// [`drop_held_pages_of`] for memory about to be freed. PASSIVE.
+pub(crate) fn drop_held_pages(passive: PassiveLevel, adapter: &AdapterContext, resource: u32) -> bool {
+    let Ok(_guard) = lock(passive, Kind::GpuPaging) else {
+        return false;
+    };
+    let named = st().held.pages.iter().flatten().any(|h| h.resource == resource);
+    if !named {
+        // Never mapped, or the client that mapped it is closed.
+        return GPU_NOGO.load(Ordering::Relaxed) == 0;
+    }
+    let Ok(client) = st().client() else {
+        return false;
+    };
+    drop_held_pages_of(&Io { passive, adapter, client }, resource)
+}
+
+/// Native allocation `id` mapped whole: its slot, and its picture there. Under the mutex.
+fn hold_video(
+    io: &Io<'_>,
+    space: PgSpace,
+    id: u32,
+    keep: Option<usize>,
+) -> Result<(usize, helios_kmd_logic::nv_gdi::Plane), u32> {
+    let used = KEPT_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let (memory, map, surface, slot) = {
+        let mut guard = st();
+        let state = &mut *guard;
+        let a = state.allocation(id).map_err(|_| fall::ALLOCATION)?;
+        if a.poisoned {
+            return Err(fall::ALLOCATION);
+        }
+        if a.system_memory != 0 {
+            return Err(fall::SYSTEM_BACKED);
+        }
+        let surface = a.surface.ok_or(fall::SHAPE)?;
+        if nm::d3d_surface_bytes(&surface) > a.size {
+            return Err(fall::SHAPE);
+        }
+        let map = pg_gpu::vid_map(0, a.size, a.size).ok_or(fall::SHAPE)?;
+        let memory = a.memory;
+        let at = state.held.video.iter().position(|h| h.as_ref().is_some_and(|h| h.id == id));
+        if let Some(slot) = at {
+            if let Some(h) = state.held.video[slot].as_mut().filter(|h| h.memory == memory) {
+                h.used = used;
+                let va = held_va(pg_gpu::HELD_VIDEO_VA, slot) + h.delta;
+                return Ok((slot, helios_kmd_logic::nv_gdi::Plane::of(va, &surface)));
+            }
+        }
+        let ages = state.held.video.iter().map(|h| h.as_ref().map(|h| h.used));
+        let slot = at.unwrap_or_else(|| slot_for(ages, used, keep));
+        (memory, map, surface, slot)
+    };
+    if map.map_len > pg_gpu::HELD_SLOT_BYTES {
+        return Err(fall::SHAPE);
+    }
+    drop_video_slot(io, slot)?;
+    let va = held_va(pg_gpu::HELD_VIDEO_VA, slot);
+    let place = PgPlace { vid: space.held_video, vid_va: va, sys: 0, sys_va: 0 };
+    pg_map_at(io, id, memory, place, map, None)?;
+    RECTS_MAPS.fetch_add(1, Ordering::Relaxed);
+    st().held.video[slot] = Some(HeldVideo { id, memory, delta: map.delta, used });
+    Ok((slot, helios_kmd_logic::nv_gdi::Plane::of(va + map.delta, &surface)))
+}
+
+/// The pages of system surface `resource`: their slot and address. Under the mutex.
+fn hold_pages(
+    io: &Io<'_>,
+    space: PgSpace,
+    resource: u32,
+    pfns: &[u64],
+    keep: Option<usize>,
+) -> Result<(usize, u64), u32> {
+    let len = pfns.len() as u64 * pg_gpu::PAGE;
+    if len == 0 || len > pg_gpu::HELD_SLOT_BYTES {
+        return Err(fall::SHAPE);
+    }
+    let used = KEPT_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let slot = {
+        let mut guard = st();
+        let state = &mut *guard;
+        let at = state.held.pages.iter().position(|h| h.as_ref().is_some_and(|h| h.resource == resource));
+        if let Some(slot) = at {
+            // Longer is as good: a surface's pages are named from its first one.
+            let same = |h: &&mut HeldPages| h.pfns.get(..pfns.len()) == Some(pfns);
+            if let Some(h) = state.held.pages[slot].as_mut().filter(same) {
+                h.used = used;
+                return Ok((slot, held_va(pg_gpu::HELD_PAGES_VA, slot)));
+            }
+        }
+        // Both sides of one copy may be this surface with other pages: never the slot in use.
+        if at.is_some() && at == keep {
+            return Err(fall::SHAPE);
+        }
+        let ages = state.held.pages.iter().map(|h| h.as_ref().map(|h| h.used));
+        at.unwrap_or_else(|| slot_for(ages, used, keep))
+    };
+    drop_pages_slot(io, slot)?;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(pfns.len()).map_err(|_| fall::SHAPE)?;
+    copy.extend_from_slice(pfns);
+    let owner = held_owner(resource);
+    let (desc, new) = take_desc(pfns, owner).map_err(|error| fall::DESCRIPTOR | (error as u32) << 8)?;
+    if new {
+        alloc_system_descriptor(io, desc, pfns, len).map_err(|error| fall::DESCRIPTOR | (error as u32) << 8)?;
+        DESC_NEW.fetch_add(1, Ordering::Relaxed);
+    }
+    let va = held_va(pg_gpu::HELD_PAGES_VA, slot);
+    let piece = nm::MappingPiece { va, memory_offset: 0, len };
+    if let Err(error) = map_in_window(io, desc, space.held_pages, cc::MAP_FLAGS_SYSMEM, piece) {
+        give_back_desc(io, desc, new);
+        return Err(fall::SYS_MAP | (error as u32) << 8);
+    }
+    if new {
+        // Unrecorded (no memory): it is freed at its unmap.
+        let _ = st().descs.insert(desc, pfns, owner);
+    }
+    RECTS_MAPS.fetch_add(1, Ordering::Relaxed);
+    st().held.pages[slot] = Some(HeldPages { resource, pfns: copy, desc, used });
+    Ok((slot, va))
+}
+
+/// One side of [`rects`]: 32-bit pixels.
+#[derive(Clone, Copy)]
+pub(crate) enum RectSide<'a> {
+    /// A native allocation in video memory, block-linear.
+    Native(u32),
+    /// System pages of `resource`, pitch-linear from the first byte of the first one, resident for
+    /// the call.
+    Pages {
+        resource: u32,
+        pfns: &'a [u64],
+        width: u32,
+        height: u32,
+        pitch: u32,
+    },
+}
+
+/// What [`rects`] does.
+#[derive(Clone, Copy)]
+pub(crate) enum RectWork<'a> {
+    Copy(RectSide<'a>, helios_kmd_logic::ce_present::Remap),
+    Fill(u32),
+}
+
+/// Copy or fill `moves` of `to`, in order, on the paging copy channel, and wait for it. `Err`: a
+/// `fall` reason; nothing is pending on the GPU, but earlier rectangles may be done. PASSIVE. The
+/// allocations named must not be destroyed meanwhile (a GDI job or a Present holds them).
+pub(crate) fn rects(
+    passive: PassiveLevel,
+    adapter: &AdapterContext,
+    work: RectWork<'_>,
+    to: RectSide<'_>,
+    moves: &[helios_kmd_logic::nv_gdi::Move],
+) -> Result<(), u32> {
+    let began = now();
+    let result = rects_inner(passive, adapter, work, to, moves);
+    let us = np::ticks_to_us(now().saturating_sub(began));
+    RECTS_US.fetch_add(us, Ordering::Relaxed);
+    RECTS_MAX_US.fetch_max(us, Ordering::Relaxed);
+    result
+}
+
+fn rects_inner(
+    passive: PassiveLevel,
+    adapter: &AdapterContext,
+    work: RectWork<'_>,
+    to: RectSide<'_>,
+    moves: &[helios_kmd_logic::nv_gdi::Move],
+) -> Result<(), u32> {
+    use super::native_channel::pg_channel;
+    use helios_kmd_logic::nv_gdi as gdi;
+    if moves.is_empty() {
+        return Ok(());
+    }
+    if GPU_NOGO.load(Ordering::Relaxed) != 0 {
+        return Err(fall::NO_GO);
+    }
+    let op_guard = pg_channel::lock(passive, COPY_LOCK_MS).ok_or(fall::LOCK)?;
+    let guard = lock(passive, Kind::GpuPaging).map_err(|_| fall::LOCK)?;
+    let client = st().client().map_err(|_| fall::CLIENT)?;
+    let io = Io { passive, adapter, client };
+    let space = ensure_pg_space(&io).map_err(|error| fall::SPACE | (error as u32) << 8)?;
+    drop(guard);
+    if space.held_video == 0 || space.held_pages == 0 {
+        return Err(fall::SPACE);
+    }
+    pg_channel::ensure(passive, adapter, &client, space.space, &op_guard)
+        .map_err(|error| fall::CHANNEL | (error as u32) << 8)?;
+
+    let guard = lock(passive, Kind::GpuPaging).map_err(|_| fall::LOCK)?;
+    if st().client.as_ref().map(|c| c.epoch) != Some(client.epoch) {
+        return Err(fall::CLIENT);
+    }
+    // Where a side is, and the slot it must keep while the other side is mapped.
+    type Place = (gdi::Plane, Option<usize>, Option<usize>);
+    let place = |side: RectSide<'_>, keep: (Option<usize>, Option<usize>)| -> Result<Place, u32> {
+        match side {
+            RectSide::Native(id) => {
+                let (slot, plane) = hold_video(&io, space, id, keep.0)?;
+                Ok((plane, Some(slot), None))
+            }
+            RectSide::Pages { resource, pfns, width, height, pitch } => {
+                if u64::from(pitch) * u64::from(height) > pfns.len() as u64 * pg_gpu::PAGE {
+                    return Err(fall::SHAPE);
+                }
+                let (slot, va) = hold_pages(&io, space, resource, pfns, keep.1)?;
+                Ok((gdi::Plane { va, width, height, pitch, tiled: None }, None, Some(slot)))
+            }
+        }
+    };
+    let (to, video, pages) = place(to, (None, None))?;
+    let work = match work {
+        RectWork::Copy(from, remap) => gdi::Work::Copy(place(from, (video, pages))?.0, remap),
+        RectWork::Fill(color) => gdi::Work::Fill(color),
+    };
+    drop(guard);
+    let gen = helios_kmd_logic::ce_present::Gen::Gb202;
+    for chunk in moves.chunks(gdi::RECTS_PER_PUSH) {
+        pg_channel::run(passive, adapter, &client, &op_guard, gdi::bytes_of(chunk), |p, first, sem, seq| {
+            gdi::push(p, gen, first, work, &to, chunk, sem, seq)
+        })
+        .map_err(|error| fall::RUN | (error as u32) << 8)?;
+    }
+    Ok(())
 }
 
 /// Where [`gpu_copy`] writes.
@@ -5790,6 +6179,7 @@ pub fn destroy(passive: PassiveLevel, adapter: &AdapterContext, id: u32) -> Resu
     unmapped?;
     // Its pages are VidMm's to free now: no idle descriptor may outlive it.
     drop_kept_of(&io, id, 0);
+    drop_held_video(&io, id);
     drop_idle_descs_of(&io, id);
     io.rm_free(nd::H_DEVICE, memory)?;
     super::nvda::forget_memory(memory);
@@ -6095,6 +6485,7 @@ pub fn forget(passive: PassiveLevel) {
     state.idle_spaces.clear();
     state.pg_space = None;
     state.kept = [const { None }; pg_gpu::KEPT_SLOTS];
+    state.held = Held::new();
     // Pins kept because the host's answer was unknown: the sweep closed every
     // object that could name them.
     let mut orphans = core::mem::take(&mut state.orphan_pins);

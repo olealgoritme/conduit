@@ -2363,7 +2363,13 @@ unsafe fn destroy_allocation_ctx(
     // `GdiAccel`: the executor finishes the queued GDI jobs that name it first (one relaxed load
     // when none is queued).
     if adapter.is_current_generation(ctx.serial) && crate::ddi::gdi_accel::on() {
-        crate::ddi::gdi_exec::drain_for(passive, adapter, ctx.resource_id);
+        // `NvGdi`: the executor's name of a native surface.
+        let resource = if ctx.native_id != 0 {
+            crate::ddi::nv_gdi::resource_of(ctx.native_id)
+        } else {
+            ctx.resource_id
+        };
+        crate::ddi::gdi_exec::drain_for(passive, adapter, resource);
     }
     // `RvOff` 0x4000: its system pages are not its content any more (one load otherwise).
     if adapter.is_current_generation(ctx.serial) {
@@ -5083,6 +5089,41 @@ pub unsafe extern "C" fn dxgkddi_get_standard_allocation_driver_data(
             let p = args.__bindgen_anon_1.pCreateGdiSurfaceData;
             !p.is_null() && (*p).Type as u32 == GDI_SURFACE_TYPE_TEXTURE
         };
+    // `NvGdi`: a GDI surface nobody maps for the CPU is native video memory, described by NVIDIA's
+    // own record; it has no resource data and no pitch.
+    if args.StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE && crate::ddi::nv_gdi::on() {
+        // SAFETY: the union arm is selected by StandardAllocationType; null is skipped. dxgkrnl's
+        // live, writable struct for the call.
+        if let Some(sd) = unsafe { args.__bindgen_anon_1.pCreateGdiSurfaceData.as_mut() } {
+            let (gdi_type, format) = (sd.Type as u32, sd.Format as u32);
+            let record = crate::ddi::nv_gdi::describe(gdi_type, sd.Width, sd.Height, format);
+            let filling = !args.pAllocationPrivateDriverData.is_null();
+            if filling {
+                crate::ddi::nv_gdi::note_described(gdi_type, format, record.is_some());
+            }
+            if let Some(record) = record {
+                if filling {
+                    if (args.AllocationPrivateDriverDataSize as usize) < record.len() {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    // SAFETY: that many bytes are writable (checked just above).
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            record.as_ptr(),
+                            args.pAllocationPrivateDriverData as *mut u8,
+                            record.len(),
+                        );
+                    }
+                    sd.Pitch = 0;
+                    let bytes = u64::from(sd.Width) * u64::from(sd.Height) * 4;
+                    crate::ddi::std_census::note_request(standard_allocation_type, gdi_type, bytes);
+                }
+                args.AllocationPrivateDriverDataSize = record.len() as u32;
+                args.ResourcePrivateDriverDataSize = 0;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
     let priv_size: u32 = if gdi_texture_request && crate::virtio::rm_client::vidmem::knob_on() {
         helios_protocol::HELIOS_WDDM_PRIVATE_WITH_LAYOUT_BYTES as u32
     } else {

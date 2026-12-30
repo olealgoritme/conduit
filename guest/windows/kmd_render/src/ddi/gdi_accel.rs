@@ -115,6 +115,10 @@ pub(crate) fn reported_caps(knobs: &crate::adapter::AdapterKnobs) -> u32 {
 }
 
 fn caps_of(k: &crate::adapter::AdapterKnobs) -> ga::Caps {
+    // `NvGdi`: the copies run on the paging copy channel, whatever the knobs of the other path say.
+    if crate::ddi::nv_gdi::on() {
+        return ga::resolve_caps(1);
+    }
     ga::resolve_caps_with(
         k.gdi_accel,
         helios_kmd_logic::rm_vidmem::knob_on(k.gdi_redir_vram),
@@ -263,6 +267,18 @@ unsafe fn surface_at(
     } else {
         None
     };
+    // `NvGdi`: a native surface has no `PresentAllocInfo`.
+    if crate::ddi::nv_gdi::on() {
+        // SAFETY: as below.
+        let id = unsafe { crate::ddi::create_allocation::present_native_id(adapter, h) };
+        if id != 0 {
+            let surface = crate::ddi::nv_gdi::surface(id);
+            if let (Some(s), Some((seg, addr))) = (&surface, placement) {
+                note_placement(s.resource_id, seg, addr);
+            }
+            return surface;
+        }
+    }
     // SAFETY: a handle dxgkrnl round-trips from our OpenAllocation, as for a Present.
     let info = unsafe { crate::ddi::create_allocation::present_alloc_info(Some(adapter), h) }?;
     if let Some((seg, addr)) = placement {

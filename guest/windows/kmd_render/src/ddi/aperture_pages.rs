@@ -112,7 +112,10 @@ pub(crate) fn wants(std_type: u32, gdi_type: u32) -> bool {
     if std_type == STD_STAGINGSURFACE && crate::ddi::wddm_surface::nvidia_selected() {
         return true;
     }
-    on() && std_type == STD_GDISURFACE && (gdi_type == GDI_STAGING_CPUVISIBLE || gdi_type == GDI_LOOKUPTABLE)
+    // `NvGdi`: the GDI executor reads what win32k drew there.
+    (on() || crate::ddi::nv_gdi::on())
+        && std_type == STD_GDISURFACE
+        && (gdi_type == GDI_STAGING_CPUVISIBLE || gdi_type == GDI_LOOKUPTABLE)
 }
 
 /// Track `resource_id` (`size` bytes). PASSIVE (CreateAllocation): the page array is allocated

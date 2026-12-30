@@ -239,17 +239,25 @@ pub struct Window {
     pub count: usize,
 }
 
-/// The `DRM_FORMAT_*` of a D3D record's 32-bit colour format. The codes were read from the
+/// The `DXGI_FORMAT` of a D3D record's 32-bit colour format. The codes were read from the
 /// 610.88 UMD's records of textures that differ in format only.
+const fn dxgi(format: u32) -> Option<u32> {
+    match format {
+        0x07 => Some(87),
+        0x88 => Some(91),
+        0x09 => Some(88),
+        0x20 => Some(28),
+        0x59 => Some(29),
+        _ => None,
+    }
+}
+
+/// Its `DRM_FORMAT_*`.
 const fn fourcc(format: u32) -> Option<u32> {
-    cp::dst_fourcc_for_dxgi(match format {
-        0x07 => 87,
-        0x88 => 91,
-        0x09 => 88,
-        0x20 => 28,
-        0x59 => 29,
-        _ => return None,
-    })
+    match dxgi(format) {
+        Some(format) => cp::dst_fourcc_for_dxgi(format),
+        None => None,
+    }
 }
 
 const PIXEL_BYTES: u32 = 4;
@@ -337,6 +345,38 @@ pub fn window_copy(
     Ok((bytes, window))
 }
 
+/// The copy of a Present into a native window surface (`nv_gdi`): the rectangles and rules of
+/// [`window_copy`], the destination block-linear in video memory. Only for a surface whose memory
+/// is not compressed: the copy engine writes it as plain memory.
+pub fn tiled_copy(
+    request: &Request<'_>,
+    ids: (u32, u32),
+    source: &Side,
+    destination: &Side,
+    max: u64,
+) -> Result<(u64, Window), Why> {
+    if ids.0 == ids.1 {
+        return Err(Why::Same);
+    }
+    if destination.system {
+        return Err(Why::System);
+    }
+    let to = destination.surface.ok_or(Why::Destination)?;
+    let bytes = d3d_surface_bytes(&to);
+    if bytes == 0 || bytes > destination.size || bytes > max {
+        return Err(Why::Size);
+    }
+    let linear = Linear {
+        width: to.width,
+        height: to.height,
+        pitch: to.pitch,
+        dxgi_format: dxgi(destination.format).ok_or(Why::Destination)?,
+    };
+    let (_, mut window) = window_copy(request, source, &linear, max)?;
+    window.bytes = bytes;
+    Ok((bytes, window))
+}
+
 /// The GPFIFO positions a channel may not pass while Present copies are owed, oldest first.
 /// `latest` is the GP_PUT of the last submission taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,13 +437,15 @@ impl<const N: usize> Default for Holds<N> {
 }
 
 /// One copy: `bytes` from the start of native allocation `source` to that of `destination`; with
-/// `window`, its rectangles into the pages of the KMD's resource `destination` instead.
+/// `window`, its rectangles into the pages of the KMD's resource `destination` instead, or, when
+/// `tiled`, into native allocation `destination`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Blit {
     pub source: u32,
     pub destination: u32,
     pub bytes: u64,
     pub window: Option<Window>,
+    pub tiled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,6 +486,7 @@ const FREE: Row = Row {
         destination: 0,
         bytes: 0,
         window: None,
+        tiled: false,
     },
 };
 
@@ -829,8 +872,8 @@ mod tests {
         assert_eq!(h.len(), 3);
     }
 
-    const A: Blit = Blit { source: 1, destination: 2, bytes: 64, window: None };
-    const B: Blit = Blit { source: 3, destination: 2, bytes: 64, window: None };
+    const A: Blit = Blit { source: 1, destination: 2, bytes: 64, window: None, tiled: false };
+    const B: Blit = Blit { source: 3, destination: 2, bytes: 64, window: None, tiled: false };
 
     #[test]
     fn a_copy_goes_from_its_present_to_its_submission() {

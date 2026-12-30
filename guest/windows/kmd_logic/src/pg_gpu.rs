@@ -268,7 +268,7 @@ pub fn release_push(
     release(p, semaphore_va, seq)
 }
 
-fn release(p: &mut Push<'_>, semaphore_va: u64, seq: u64) -> Result<(), PushError> {
+pub(crate) fn release(p: &mut Push<'_>, semaphore_va: u64, seq: u64) -> Result<(), PushError> {
     cp::release(
         p,
         cp::Release {
@@ -332,7 +332,16 @@ pub const KEPT_SLOT_BYTES: u64 = 128 << 20;
 pub const KEPT_WINDOW_BYTES: u64 = KEPT_SLOTS as u64 * KEPT_SLOT_BYTES;
 const _: () = assert!(SYS_WINDOW_VA + SYS_WINDOW_BYTES <= KEPT_SOURCE_VA);
 const _: () = assert!(KEPT_SOURCE_VA + KEPT_WINDOW_BYTES <= KEPT_PAGES_VA);
-const _: () = assert!(KEPT_PAGES_VA + KEPT_WINDOW_BYTES <= cp::MAX_VA);
+const _: () = assert!(KEPT_PAGES_VA + KEPT_WINDOW_BYTES <= HELD_VIDEO_VA);
+/// The windows of the surfaces GDI commands use (`NvGdi`): each native surface and each set of
+/// system pages has a slot of its own while it is in use.
+pub const HELD_VIDEO_VA: u64 = 0x60_0000_0000;
+pub const HELD_VIDEO_SLOTS: usize = 16;
+pub const HELD_PAGES_VA: u64 = 0x68_0000_0000;
+pub const HELD_PAGES_SLOTS: usize = 8;
+pub const HELD_SLOT_BYTES: u64 = 128 << 20;
+const _: () = assert!(HELD_VIDEO_VA + HELD_VIDEO_SLOTS as u64 * HELD_SLOT_BYTES <= HELD_PAGES_VA);
+const _: () = assert!(HELD_PAGES_VA + HELD_PAGES_SLOTS as u64 * HELD_SLOT_BYTES <= cp::MAX_VA);
 const _: () = assert!(CHUNK_BYTES + 2 * BIG_PAGE <= VID_WINDOW_BYTES);
 const _: () = assert!(CHUNK_BYTES + PAGE <= SYS_WINDOW_BYTES);
 const _: () = assert!(SYS_WINDOW_VA + SYS_WINDOW_BYTES <= cp::MAX_VA);

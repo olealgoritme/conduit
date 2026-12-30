@@ -210,6 +210,10 @@ impl AdapterContext {
         if crate::ddi::gdi_thread::leaked() {
             self.hpd_worker_leaked.store(1, Ordering::Release);
         }
+        // `NvGdi`: the executor's bounce buffer (a no-op when it was never made).
+        if let Some(passive) = crate::irql::PassiveLevel::try_assume() {
+            crate::ddi::nv_gdi::stop(passive, self);
+        }
         // The native Blt copies' thread (`NvBltCopy`; a no-op when it never started).
         crate::ddi::native_blt::stop();
         if crate::ddi::native_blt::leaked() {

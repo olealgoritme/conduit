@@ -209,6 +209,21 @@ fn native_blit(request: &Request<'_>, ids: (u32, u32)) -> Result<Blit, logic::Wh
         crate::virtio::native_memory::blt_side(ids.0),
         crate::virtio::native_memory::blt_side(ids.1),
     );
+    // `NvGdi`: the window's surface is native too.
+    if crate::ddi::nv_gdi::on() && crate::virtio::native_memory::is_gdi(ids.1) {
+        let (Some(source), Some(destination)) = sides else {
+            return Err(logic::Why::NoSurface);
+        };
+        let max = helios_kmd_logic::pg_gpu::HELD_SLOT_BYTES;
+        let (bytes, window) = logic::tiled_copy(request, ids, &source, &destination, max)?;
+        return Ok(Blit {
+            source: ids.0,
+            destination: ids.1,
+            bytes,
+            window: Some(window),
+            tiled: true,
+        });
+    }
     let bytes = match sides {
         (Some(source), Some(destination)) => logic::whole_copy(
             request,
@@ -224,6 +239,7 @@ fn native_blit(request: &Request<'_>, ids: (u32, u32)) -> Result<Blit, logic::Wh
         destination: ids.1,
         bytes,
         window: None,
+        tiled: false,
     })
 }
 
@@ -258,6 +274,7 @@ fn window_blit(
         destination: to.resource_id,
         bytes,
         window: Some(window),
+        tiled: false,
     })
 }
 
@@ -306,6 +323,7 @@ fn run(
 ) -> Result<(), u32> {
     use crate::virtio::native_memory::{gpu_copy, CopyTo};
     let to = match &copy.window {
+        Some(window) if copy.tiled => return crate::ddi::nv_gdi::present(passive, adapter, copy, window),
         None => CopyTo::Native(copy.destination),
         Some(window) => {
             let count = window.bytes.div_ceil(4096) as usize;
