@@ -28,8 +28,9 @@
 //!   host RM channel should replace it.
 //! * `SuspendContext` (`NvSuspend`, default 1) takes the context's TSG off the
 //!   host runlist and preempts it with a wait before it returns STATUS_SUCCESS
-//!   ("suspended at the time of this call"); `ResumeContext` puts it back. See
-//!   [`dxgkddi_suspend_context`] and `helios_kmd_logic::ctx_suspend`.
+//!   ("suspended at the time of this call"), or a failure status if the preempt
+//!   failed; `ResumeContext` puts it back. See [`dxgkddi_suspend_context`] and
+//!   `helios_kmd_logic::ctx_suspend`.
 //! * `SetupPriorityBands`, `SetSchedulingLogBuffer`,
 //!   `SetContextSchedulingProperties`, `NotifyContextPriorityChange` store what
 //!   they are given and succeed; nothing consumes it yet (the host RM runlist
@@ -245,7 +246,7 @@ static SUSPEND_KNOB: AtomicU32 = AtomicU32::new(u32::MAX);
 static SUSPEND_US: AtomicU32 = AtomicU32::new(0);
 /// Suspends that took a TSG off the runlist and preempted it (`HwsSusReal`), found nothing
 /// on the runlist (no channel, already off: `HwsSusNone`), failed (`HwsSusFail`, last error
-/// `HwsSusErr` = 0x100 | NativeError), came above PASSIVE (`HwsSusIrql`, reported without a
+/// `HwsSusErr` = 0x100 | NativeError), came above PASSIVE (`HwsSusIrql`, no
 /// preempt), were for the Vulkan copy context (`HwsSusCopy`); contexts suspended now
 /// (`HwsSusNow`); resumes that put a TSG back (`HwsResReal`) or failed (`HwsResFail`, last
 /// error `HwsResErr`).
@@ -2037,10 +2038,14 @@ pub unsafe extern "C" fn dxgkddi_notify_context_priority_change(
 /// without a channel has nothing on the GPU. Work the UMD submits while suspended is
 /// written to the ring and the doorbell rung as usual; it runs after ResumeContext.
 ///
-/// A failed preempt (RM refused or timed out, `HwsSusFail`) is still reported as success:
-/// the TSG is off the runlist either way, and a TSG that does not come off the engine is
-/// one the hang watch reports. `NvSuspend` 0: the old stand-in, "already suspended" with
-/// nothing done.
+/// A suspend that did not happen is STATUS_UNSUCCESSFUL: RM refused the preempt or it timed
+/// out (`HwsSusFail`), or the call came above PASSIVE (`HwsSusIrql`). dxgkrnl 10.0.26100
+/// neither retries nor resets for it: `ADAPTER_RENDER::DdiSuspendContext` traces the status
+/// and dxgmms2 (`VidSchiSuspendResumeHwContext`), which singles out only STATUS_PENDING,
+/// goes on as after a completed suspend. So a TSG that stays on the engine is still for the
+/// hang watch to report. The context counts as suspended: ResumeContext follows.
+///
+/// `NvSuspend` 0: the old stand-in, "already suspended" with nothing done.
 pub unsafe extern "C" fn dxgkddi_suspend_context(
     _h_adapter: IN_CONST_HANDLE,
     args: IN_CONST_PDXGKARG_SUSPENDCONTEXT,
@@ -2066,7 +2071,12 @@ pub unsafe extern "C" fn dxgkddi_suspend_context(
     }
     let Some(passive) = crate::irql::PassiveLevel::try_assume() else {
         SUS_IRQL.fetch_add(1, Ordering::Relaxed);
-        return STATUS_SUCCESS;
+        // The knob may not be read yet; reading it needs PASSIVE.
+        return if SUSPEND_KNOB.load(Ordering::Relaxed) == 0 {
+            STATUS_SUCCESS
+        } else {
+            wdk_sys::STATUS_UNSUCCESSFUL
+        };
     };
     if suspend_mode() == suspend_logic::Mode::Report {
         return STATUS_SUCCESS;
@@ -2095,6 +2105,7 @@ pub unsafe extern "C" fn dxgkddi_suspend_context(
         Some(Err(error)) => {
             SUS_FAIL.fetch_add(1, Ordering::Relaxed);
             SUS_ERR.store(native_code(Err(error)), Ordering::Relaxed);
+            return wdk_sys::STATUS_UNSUCCESSFUL;
         }
     }
     STATUS_SUCCESS
