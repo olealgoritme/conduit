@@ -330,7 +330,7 @@ mod tests {
         }
         assert_eq!(r.count_for_owner(7), 2_000);
         // The per-process bound is the handle bound + 2.
-        assert_eq!(b.per_owner_max, 4_096 + 2);
+        assert_eq!(b.per_owner_max, crate::rm_limits::HANDLES.per_owner_max + 2);
     }
 
     #[test]
