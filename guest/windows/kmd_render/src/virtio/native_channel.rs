@@ -25,7 +25,8 @@ use crate::irql::PassiveLevel;
 use crate::sync::{PassiveMutex, SpinLock};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use helios_kmd_logic::ce_present::{self as cp, Token};
 pub(crate) use helios_kmd_logic::ctx_suspend::Step;
 use helios_kmd_logic::ctx_suspend::Sched;
@@ -530,6 +531,9 @@ pub(crate) struct NativeContext {
     /// The TSG's engine (`NV2080_ENGINE_TYPE`): graphics, or an async copy engine for the
     /// copy context's channel (`CopyChannel`).
     engine: u32,
+    /// The context's second TSG (`nc::wants_own_group`), a `Box` made by the first queue that
+    /// needs it: suspended, resumed, recovered and destroyed with this one. Null = none.
+    second: AtomicPtr<NativeContext>,
 }
 
 /// A TSG's preemption state (`NvPreempt`, `helios_kmd_logic::ctxsw_preempt`): the gate
@@ -558,9 +562,44 @@ impl NativeContext {
     /// hung context; idempotent (a context never scheduled, already taken off or
     /// suspended sends nothing), and a later ResumeContext does not put it back. PASSIVE.
     pub(crate) fn unschedule(&self, passive: PassiveLevel) -> Result<(), NativeError> {
-        self.with_client(passive, |io, client| {
+        let first = self.with_client(passive, |io, client| {
             self.transition(io, client, Sched::kill, None).map(|_| ())
-        })
+        });
+        let second = self.second().map_or(Ok(()), |c| c.unschedule(passive));
+        first.and(second)
+    }
+
+    /// The context's second TSG, if a queue made it.
+    fn second(&self) -> Option<&NativeContext> {
+        // SAFETY: null or a `Box` published once by `second_or_create` and freed by `destroy`,
+        // which has the context exclusively.
+        unsafe { self.second.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// The second TSG, made on first use; suspended if this context is. PASSIVE.
+    fn second_or_create(&self, io: Io<'_>, native: &NativeProcess) -> Result<&NativeContext, NativeError> {
+        if let Some(second) = self.second() {
+            return Ok(second);
+        }
+        // SAFETY: the process outlives its contexts (`NativeContext`).
+        let process = unsafe { self.process.as_ref() }.ok_or(NativeError::Invalid)?;
+        let made = Self::create_group(io, process, native, self.owner, false)?;
+        let made = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(made));
+        if let Err(other) =
+            self.second.compare_exchange(ptr::null_mut(), made, Ordering::AcqRel, Ordering::Acquire)
+        {
+            // SAFETY: `made` was never published; `other` is the published one.
+            unsafe {
+                let _ = alloc::boxed::Box::from_raw(made).destroy(io.passive);
+                return Ok(&*other);
+            }
+        }
+        // SAFETY: published above, freed only by `destroy`.
+        let second = unsafe { &*made };
+        if self.is_suspended() {
+            second.transition(io, &native.client, Sched::suspend, None)?;
+        }
+        Ok(second)
     }
 
     /// `DxgkDdiSuspendContext` (`helios_kmd_logic::ctx_suspend`): the TSG off the runlist
@@ -575,6 +614,10 @@ impl NativeContext {
             step = self.transition(io, client, Sched::suspend, Some(timeout_us))?;
             Ok(())
         })?;
+        if let Some(second) = self.second() {
+            let other = second.suspend(passive, timeout_us)?;
+            step = if step == Step::None { other } else { step };
+        }
         Ok(step)
     }
 
@@ -586,6 +629,10 @@ impl NativeContext {
             step = self.transition(io, client, Sched::resume, None)?;
             Ok(())
         })?;
+        if let Some(second) = self.second() {
+            let other = second.resume(passive)?;
+            step = if step == Step::None { other } else { step };
+        }
         Ok(step)
     }
 
@@ -707,15 +754,27 @@ impl NativeContext {
         // CreateContext runs in the calling process: the exit gate's EPROCESS (`hws::exit_gate`).
         process.bind_eprocess();
         let native = ensure_process(passive, adapter, process)?;
-        let key = &*process as *const ProcessContext as usize;
-        let handles = ObjectHandles::mint()?;
-        let tsg = handles.at(0);
-        let ctxshare = handles.at(1);
         let io = Io {
             passive,
             adapter,
             epoch: native.epoch,
         };
+        Self::create_group(io, process, &native, owner, async_copy)
+    }
+
+    /// The TSG and its context share.
+    fn create_group(
+        io: Io<'_>,
+        process: &ProcessContext,
+        native: &NativeProcess,
+        owner: DeviceOwner,
+        async_copy: bool,
+    ) -> Result<Self, NativeError> {
+        let Io { passive, adapter, .. } = io;
+        let key = process as *const ProcessContext as usize;
+        let handles = ObjectHandles::mint()?;
+        let tsg = handles.at(0);
+        let ctxshare = handles.at(1);
         let mut engine = cc::ENGINE_GRAPHICS;
         let result = (|| {
             validate_blackwell(io, &native.client)?;
@@ -754,7 +813,7 @@ impl NativeContext {
         };
         Ok(Self {
             adapter: adapter as *const AdapterContext as *mut AdapterContext,
-            process,
+            process: process as *const ProcessContext as *mut ProcessContext,
             owner,
             epoch,
             tsg,
@@ -767,10 +826,16 @@ impl NativeContext {
             preempt: Preempt::default(),
             hw_tsg: AtomicU32::new(u32::MAX),
             engine,
+            second: AtomicPtr::new(ptr::null_mut()),
         })
     }
 
     pub(crate) fn destroy(&mut self, passive: PassiveLevel) -> Result<(), NativeError> {
+        let second = core::mem::replace(self.second.get_mut(), ptr::null_mut());
+        if !second.is_null() {
+            // SAFETY: the `Box` `second_or_create` published, taken once here.
+            let _ = unsafe { alloc::boxed::Box::from_raw(second) }.destroy(passive);
+        }
         let Some(adapter) = (unsafe { self.adapter.as_ref() }) else {
             return Ok(());
         };
@@ -955,6 +1020,9 @@ pub(crate) struct NativeQueue {
     _progress_fence_gpu: u64,
     /// Recovered (`mark_dead`): submissions no longer reach the channel.
     dead: core::sync::atomic::AtomicBool,
+    /// The TSG and context share the channel is under: the context's, or its second TSG's.
+    tsg: u32,
+    ctxshare: u32,
     /// The compute-only channel's VEID (0: the channel is on the context's
     /// share), and whether the queue counts as the context's graphics queue.
     veid: u32,
@@ -1055,6 +1123,11 @@ impl NativeQueue {
         // Nomad DX12: Xid 13 MME MISSING_MACRO_DATA). NvQVeidOff=1 keeps every
         // queue on VEID 0. NvQVeid* record the outcome.
         let mut veid = 0u32;
+        let (mut tsg, mut ctxshare) = (context.tsg, context.ctxshare);
+        static KINDS: AtomicU32 = AtomicU32::new(0);
+        let kinds = KINDS.load(Ordering::Relaxed) << 4 | u32::from(queue.kind() & 0xf);
+        KINDS.store(kinds, Ordering::Relaxed);
+        crate::diag::record_named_bytes(b"NvQKinds", kinds);
         let mut parts = QueueParts::default();
         let mut result = Err(NativeError::Invalid);
         let graphics_queues = context.graphics_queues.load(Ordering::Acquire);
@@ -1104,10 +1177,24 @@ impl NativeQueue {
                 handles: Some(handles),
                 ..QueueParts::default()
             };
+            // A copy queue on the graphics queue's TSG shares its GR context. NvQGroupOff=1
+            // keeps it there; NvQGroupMade counts the queues given the second TSG.
+            let group = if nc::wants_own_group(queue.kind(), graphics_queues)
+                && crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvQGroupOff"), 0) == 0
+            {
+                static MADE: AtomicU32 = AtomicU32::new(0);
+                let second = context.second_or_create(io, &native)?;
+                crate::diag::record_named_bytes(b"NvQGroupMade", MADE.fetch_add(1, Ordering::Relaxed) + 1);
+                second
+            } else {
+                context
+            };
+            tsg = group.tsg;
+            ctxshare = group.ctxshare;
             result = create_queue_objects(
                 io,
                 &native.client,
-                context,
+                group,
                 native.vaspace,
                 queue,
                 &mut parts,
@@ -1150,6 +1237,8 @@ impl NativeQueue {
             _progress_fence_gpu: progress_gpu,
             dead: core::sync::atomic::AtomicBool::new(false),
             veid,
+            tsg,
+            ctxshare,
             graphics,
             gpfifo_va: queue.gpfifo_va,
             // SAFETY: a scalar read of the current process id (CreateHwQueue runs in the
@@ -1482,8 +1571,8 @@ impl NativeQueue {
                 (Some(handles), true) => handles.at(5),
                 _ => 0,
             },
-            tsg: context.map_or(0, |c| c.tsg),
-            ctxshare: context.map_or(0, |c| c.ctxshare),
+            tsg: self.tsg,
+            ctxshare: self.ctxshare,
             process_key: context.map_or(0, |c| c.process_key()),
             context_key: context.map_or(0, |c| c as *const NativeContext as usize),
             history,
@@ -1705,7 +1794,7 @@ impl NativeQueue {
         // dxgkrnl never repeats DestroyHwQueue: what RM would not free is filed for
         // DestroyProcess and the queue goes either way (its fence page unlocks in
         // `Drop`).
-        let _ = self.parts.destroy(io, &native.client, context.tsg);
+        let _ = self.parts.destroy(io, &native.client, self.tsg);
         file_leftovers(context.process_key(), native.epoch, &mut self.parts.left);
         self.release_context_slots(context);
         Ok(())

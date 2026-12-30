@@ -245,6 +245,8 @@ impl QueuePrivate {
 /// queue's TSG (runqueue 1), so its methods never interleave with the 3D stream of VEID 0.
 pub const QUEUE_KIND_GRAPHICS: u8 = 0;
 pub const QUEUE_KIND_COMPUTE: u8 = 1;
+/// A D3D12 copy queue (subchannel 4), created on the direct queue's context.
+pub const QUEUE_KIND_COPY: u8 = 2;
 
 /// Subcontexts (VEIDs) per TSG on GB202.
 pub const VEIDS: u32 = 64;
@@ -265,6 +267,14 @@ pub const fn pick_veid(used: u64) -> Option<u32> {
 /// graphics layout on VEID 0).
 pub const fn wants_own_veid(kind: u8, graphics_queues: u32) -> bool {
     kind == QUEUE_KIND_COMPUTE && graphics_queues > 0
+}
+
+/// Whether a queue of `kind` gets a channel in the context's second TSG, whose GR context the
+/// graphics queue does not share: a queue that is neither graphics nor compute (a copy
+/// queue) next to a graphics queue. It cannot have a VEID of its own like a compute queue:
+/// GR0 has no copy engine on runqueue 1 (GB202).
+pub const fn wants_own_group(kind: u8, graphics_queues: u32) -> bool {
+    kind != QUEUE_KIND_GRAPHICS && kind != QUEUE_KIND_COMPUTE && graphics_queues > 0
 }
 
 /// Parse a CUDA CreateHwQueue buffer.  A nonzero allocation is only an identity
@@ -451,7 +461,15 @@ mod tests {
         assert!(wants_own_veid(QUEUE_KIND_COMPUTE, 1));
         assert!(!wants_own_veid(QUEUE_KIND_COMPUTE, 0));
         assert!(!wants_own_veid(QUEUE_KIND_GRAPHICS, 1));
-        assert!(!wants_own_veid(2, 1));
+        assert!(!wants_own_veid(QUEUE_KIND_COPY, 1));
+    }
+
+    #[test]
+    fn only_copy_queues_next_to_a_graphics_queue_get_a_group() {
+        assert!(wants_own_group(QUEUE_KIND_COPY, 1));
+        assert!(!wants_own_group(QUEUE_KIND_COPY, 0));
+        assert!(!wants_own_group(QUEUE_KIND_GRAPHICS, 1));
+        assert!(!wants_own_group(QUEUE_KIND_COMPUTE, 1));
     }
 
     #[test]
