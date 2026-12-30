@@ -525,6 +525,8 @@ pub(crate) struct NativeContext {
     veids: AtomicU64,
     /// `NvPreempt`: the TSG's preemption modes, set once, and its GfxP buffers.
     preempt: Preempt,
+    /// `NvZcull`: the TSG's ZCull image, bound once (buffer 0 of the state's handles).
+    zcull: Preempt,
     /// The TSG's hardware id (`NVA06C_CTRL_CMD_GET_INFO`), asked once by a hang snapshot
     /// (`ddi::native_snap`); u32::MAX = not asked yet.
     hw_tsg: AtomicU32,
@@ -824,6 +826,7 @@ impl NativeContext {
             graphics_queues: AtomicU32::new(0),
             veids: AtomicU64::new(0),
             preempt: Preempt::default(),
+            zcull: Preempt::default(),
             hw_tsg: AtomicU32::new(u32::MAX),
             engine,
             second: AtomicPtr::new(ptr::null_mut()),
@@ -868,10 +871,12 @@ impl NativeContext {
         let key = self.process_key();
         if io.free(&native.client, nd::H_DEVICE, self.tsg).is_err() {
             file_leftover(key, native.epoch, nd::H_DEVICE, self.tsg);
-            // The GR context may still reference its GfxP buffers: they go with the TSG.
+            // The GR context may still reference its GfxP and ZCull buffers: they go with the TSG.
             free_preempt_buffers(io, &native.client, &self.preempt, Some((key, native.epoch)), true);
+            free_preempt_buffers(io, &native.client, &self.zcull, Some((key, native.epoch)), true);
         } else {
             free_preempt_buffers(io, &native.client, &self.preempt, Some((key, native.epoch)), false);
+            free_preempt_buffers(io, &native.client, &self.zcull, Some((key, native.epoch)), false);
         }
         Ok(())
     }
@@ -2635,6 +2640,64 @@ fn bind_gfxp(
     }
 }
 
+/// Give the TSG's GR context a ZCull image (`helios_kmd_logic::zcull_bind`), once, through its
+/// first graphics channel and before the TSG is first scheduled. A refusal leaves the context
+/// as RM made it. `NvZcOk` = images bound, `NvZcErr` = the step that failed (1 size, 2 memory,
+/// 3 virtual allocation, 4 mapping, 5 bind), `NvZcSt` = RM's status for it.
+fn bind_zcull(io: Io<'_>, client: &NativeClient, context: &NativeContext, channel: u32, vaspace: u32) {
+    use helios_kmd_logic::{ctxsw_preempt as pre, zcull_bind as zc};
+    static BOUND: AtomicU32 = AtomicU32::new(0);
+    let state = &context.zcull;
+    if crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvZcull"), 1) == 0
+        || state
+            .gate
+            .compare_exchange(pre::gate::UNTRIED, pre::gate::BUSY, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let status = |st: u32| crate::diag::record_named_bytes(b"NvZcSt", st);
+    let made = (|| -> Result<(), u32> {
+        let mut props = zc::props_params();
+        control_status(io, client, nd::H_DEVICE, pre::CTRL_ENGINE_CONTEXT_PROPERTIES, &mut props).map_err(|st| {
+            status(st);
+            1u32
+        })?;
+        let image = pre::parse_props(&props);
+        if !zc::usable(&image) {
+            return Err(1);
+        }
+        let handles = ObjectHandles::mint().map_err(|_| 2u32)?;
+        let (memory, virt) = (handles.at(0), handles.at(pre::BIND_BUFFERS as u32));
+        state.first.store(memory, Ordering::Release);
+        let params = pre::vidmem_params(client.root, &image);
+        io.alloc(client, nd::H_DEVICE, memory, rc::NV01_MEMORY_LOCAL_USER, &params)
+            .map_err(|_| 2u32)?;
+        state.live.fetch_or(1, Ordering::AcqRel);
+        let params = pre::virtual_params(client.root, vaspace, &image);
+        io.alloc(client, nd::H_DEVICE, virt, cc::NV50_MEMORY_VIRTUAL, &params)
+            .map_err(|_| 3u32)?;
+        state.live.fetch_or(1 << pre::BIND_BUFFERS, Ordering::AcqRel);
+        let va = map_dma(io, client, virt, memory, image.size).map_err(|_| 4u32)?;
+        if !pre::va_ok(va, &image) {
+            return Err(4);
+        }
+        let mut bind = zc::bind_params(client.root, channel, va);
+        control_status(io, client, nd::H_SUBDEVICE, zc::CTRL_ZCULL_BIND, &mut bind).map_err(|st| {
+            status(st);
+            5u32
+        })
+    })();
+    state.gate.store(pre::gate_after(made.is_ok()), Ordering::Release);
+    match made {
+        Ok(()) => crate::diag::record_named_bytes(b"NvZcOk", BOUND.fetch_add(1, Ordering::Relaxed) + 1),
+        Err(step) => {
+            crate::diag::record_named_bytes(b"NvZcErr", step);
+            free_preempt_buffers(io, client, state, None, false);
+        }
+    }
+}
+
 /// `MAP_MEMORY_DMA` of `memory` into the virtual allocation `virt`; the GPU VA.
 fn map_dma(
     io: Io<'_>,
@@ -2894,6 +2957,9 @@ fn create_queue_objects_on(
         // `NvPreempt` (default 0): the TSG's context-switch preemption modes, once, through
         // its first VEID 0 channel, before the TSG is first scheduled.
         set_preemption(io, client, context, handles.at(5), vaspace, own.is_none(), parts.token);
+        if own.is_none() && queue.kind() == nc::QUEUE_KIND_GRAPHICS {
+            bind_zcull(io, client, context, handles.at(5), vaspace);
+        }
         // The TSG's first channel puts it on the runlist, unless dxgkrnl has the
         // context suspended (then its ResumeContext does).
         context.transition(io, client, Sched::channel_ready, None)?;
