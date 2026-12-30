@@ -7,7 +7,7 @@
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dxgk::_D3DKMDT_COMPUTE_PREEMPTION_GRANULARITY::D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
 use crate::dxgk::_D3DKMDT_GRAPHICS_PREEMPTION_GRANULARITY::D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -1308,11 +1308,23 @@ fn segment_descriptor_stride(caller_stride: usize, descriptor_pass: bool) -> usi
     // Off by default: with the memory segment's real flags VidMm calls MapCpuHostAperture
     // for native allocations, and a refusal there is a 0x10E bugcheck.
     let honour = crate::diag::read_config_dword(crate::diag::KnobName::new(b"SegStride"), 0) != 0;
-    if honour && descriptor_pass && (own..=4 * own).contains(&caller_stride) {
+    let stride = if honour && descriptor_pass && (own..=4 * own).contains(&caller_stride) {
         caller_stride
     } else {
         own
+    };
+    if descriptor_pass {
+        MEMORY_SEGMENT_FLAGS_SEEN.store(stride != own, Ordering::Relaxed);
     }
+    stride
+}
+
+/// Whether VidMm sees the memory segment's real flags (the descriptors were placed with the
+/// caller's stride, `SegStride`), `SupportsCpuHostAperture` among them.
+static MEMORY_SEGMENT_FLAGS_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn memory_segment_flags_seen() -> bool {
+    MEMORY_SEGMENT_FLAGS_SEEN.load(Ordering::Relaxed)
 }
 
 unsafe fn query_segments(adapter: &AdapterContext, args: &DXGKARG_QUERYADAPTERINFO) -> NTSTATUS {

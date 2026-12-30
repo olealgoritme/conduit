@@ -4068,8 +4068,16 @@ unsafe fn create_one_inner(
     // APERTURE segment ("CPUVisible allocations must include an aperture segment in
     // the supported segment set" — ETW-confirmed 36th session), which without it
     // fails the whole VidPn commit → 0-path VidPn → display never activates.
+    // CDD makes its CPU-drawn surfaces (shadow, staging) with `CreateProtected`: VidMm gives such
+    // an allocation no system backing store. A CPU lock of one in a memory segment that supports
+    // the CPU host aperture ends in `VIDMM_GLOBAL::Rotate`, which dereferences that missing store
+    // (0x7E at dxgmms2+0xf3dfd). So once VidMm sees that flag they go to the aperture segment only,
+    // where a lock without it evicted them anyway. `ctx.bar_eligible` stays set: it is what
+    // makes the paging path track their system pages. The primary keeps the memory segment.
+    let host_aperture_unsafe =
+        !is_primary && crate::ddi::query_adapter_info::memory_segment_flags_seen();
     let placement = vidmm_placement(
-        bar_eligible,
+        bar_eligible && !host_aperture_unsafe,
         tracking_budget,
         bar_seg_id,
         is_primary,
