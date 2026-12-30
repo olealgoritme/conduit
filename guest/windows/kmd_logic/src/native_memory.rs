@@ -498,7 +498,23 @@ pub fn cuda_writeback(input: &[u8]) -> Option<[(usize, u32); CUDA_WRITEBACK_FIEL
 /// 0x10c..0x120 stay as the UMD wrote them). The UMD sizes the VA range it
 /// reserves for the allocation from 0xd0 (64-KiB units): a zero there was a
 /// zero-size ReserveGpuVirtualAddress and a removed D3D12 device.
-pub const D3D_WRITEBACK_FIELDS: usize = 17;
+pub const D3D_WRITEBACK_FIELDS: usize = 18;
+
+/// The size at 0x110 rounded up to whole 4-KiB pages (`0x1000_0000` = 1/16 of a 64-KiB unit),
+/// as the 610.88 KMD returns it (0x0100_0000, 0x0200_0000 and 0x000c_0000 all came back
+/// 0x1000_0000). The UMD maps the returned size cut down to whole pages: given 0x8c00_0000
+/// back unrounded it mapped 0x8000 bytes of a 0x8c00-byte texture (545x16 B8G8R8A8), and the
+/// GPU faulted writing its end.
+const fn d3d_page_rounded(integer: u32, count: u32) -> u32 {
+    // Without a count and without whole units every bit is a fraction.
+    let whole = integer & 0xffff;
+    let fraction = if whole == 0 && count == 0 { integer } else { integer & 0xff00_0000 };
+    match fraction.div_ceil(0x1000_0000) {
+        0 => integer,
+        16.. => whole + 1,
+        pages => pages << 28 | whole,
+    }
+}
 
 pub fn d3d_writeback(input: &[u8], units: u32) -> Option<[(usize, u32); D3D_WRITEBACK_FIELDS]> {
     let bytes_size = get32(input, 0x10c)?;
@@ -508,10 +524,11 @@ pub fn d3d_writeback(input: &[u8], units: u32) -> Option<[(usize, u32); D3D_WRIT
     // Three record shapes: byte-sized (0x114 = 0), unit-sized (0x10c = 0) and
     // both (a texture: 0x110 = 0, or a fixed-point count in 0x110).
     let texture = bytes_size != 0 && integer == 0 && count != 0;
-    let (cc, d0, d4) = if count == 0 {
+    let integer = d3d_page_rounded(integer, count);
+    let (cc, d0, d4) = if count == 0 && integer & 0xffff == 0 {
         (integer, 0, integer.wrapping_sub(0x1_0000))
     } else {
-        (integer & 0x3fff_ffff, units, 0xffff_0000)
+        (integer & 0xffff, units, 0xffff_0000)
     };
     let c0 = if bytes_size == 0 {
         0x4000
@@ -545,6 +562,7 @@ pub fn d3d_writeback(input: &[u8], units: u32) -> Option<[(usize, u32); D3D_WRIT
         (0xf8, 0xffff_ffff),
         (0xfc, 0xffff),
         (0x108, kind),
+        (SIZE_INTEGER_AT, integer),
     ])
 }
 
@@ -1000,12 +1018,34 @@ mod tests {
         for (at, want) in [(0xc4, 0x1_001d), (0xcc, 0x1d), (0xd0, 0x1e), (0xd8, 0x1d)] {
             assert_eq!(field(&f, at), want, "fixed +{at:#x}");
         }
-        // The inputs are not among the written fields.
-        for at in [0x8c, 0x10c, 0x110, 0x114, 0x120] {
+        // The other inputs are not among the written fields.
+        for at in [0x8c, 0x10c, 0x114, 0x120] {
             assert!(f.iter().all(|(o, _)| *o != at));
         }
         // A CUDA record is not D3D.
         assert!(!is_d3d_record(&d3d_record(&[(SIZE_UNITS_AT, 1)])));
+    }
+
+    #[test]
+    fn d3d_part_page_sizes_come_back_as_whole_pages() {
+        // (0x10c, 0x110, 0x114, units) -> (0xcc, 0xd0, 0xd4, 0x110). The first four are the
+        // captured KMD's answers; the last three are the same rule on sizes not captured.
+        for (bytes, integer, count, units, want) in [
+            (0x0002_0000, 0x0200_0000, 0, 1, (0x1000_0000, 0, 0x0fff_0000, 0x1000_0000)),
+            (0x0004_0000, 0x0100_0000, 0, 1, (0x1000_0000, 0, 0x0fff_0000, 0x1000_0000)),
+            (0x000c_0000, 0x000c_0000, 0, 1, (0x1000_0000, 0, 0x0fff_0000, 0x1000_0000)),
+            (0x8100_0000, 0xc000_0029, 0x29, 0x2a, (0x29, 0x2a, 0xffff_0000, 0xc000_0029)),
+            // 545x16 B8G8R8A8, block linear: 0x8c00 bytes, nine pages.
+            (0x8c00_0000, 0x8c00_0000, 0, 1, (0x9000_0000, 0, 0x8fff_0000, 0x9000_0000)),
+            (0x8c00_0000, 0x8c00_0003, 3, 4, (3, 4, 0xffff_0000, 0x9000_0003)),
+            // More than fifteen pages: a whole unit.
+            (0xf800_0000, 0xf800_0000, 0, 1, (1, 1, 0xffff_0000, 1)),
+        ] {
+            let b = d3d_record(&[(0x10c, bytes), (0x110, integer), (0x114, count)]);
+            let f = d3d_writeback(&b, units).unwrap();
+            let got = (field(&f, 0xcc), field(&f, 0xd0), field(&f, 0xd4), field(&f, 0x110));
+            assert_eq!(got, want, "{integer:#x} count {count:#x}");
+        }
     }
 
     #[test]
