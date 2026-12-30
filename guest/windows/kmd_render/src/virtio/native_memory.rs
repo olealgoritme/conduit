@@ -4471,7 +4471,17 @@ fn cpu_map_chunk(
     len: u64,
     expected_gpa: Option<u64>,
 ) -> Result<CpuChunk, Error> {
-    let region = nvrm::region_for(io.adapter, io.client.minor).ok_or(Error::Host)?;
+    // A fixed placement is in the CPU-visible memory segment, which is part of
+    // region 3; everything else goes where the host puts it in the RM window.
+    let region = match expected_gpa {
+        Some(_) => io
+            .adapter
+            .with_virtio(|v| v.host_visible())
+            .ok()
+            .flatten(),
+        None => nvrm::region_for(io.adapter, io.client.minor),
+    }
+    .ok_or(Error::Host)?;
     let expected = match expected_gpa {
         Some(base) => Some(base.checked_add(offset).ok_or(Error::WrongAddress)?),
         None => None,
@@ -5350,8 +5360,8 @@ fn gpu_paging_inner(
 }
 
 /// Map a native CPU-host-aperture request.  pSystemMem is already the direct
-/// Lock2 view.  Device local memory uses NVOS33 + the RM window, and succeeds
-/// only when that window placement is exactly dxgkrnl's requested GPA.
+/// Lock2 view.  Device local memory uses NVOS33 and is placed in region 3, where
+/// the segment is, at exactly dxgkrnl's requested GPA.
 pub fn map_aperture(
     passive: PassiveLevel,
     adapter: &AdapterContext,

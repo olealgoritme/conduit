@@ -1327,8 +1327,16 @@ pub fn host_mmap_within(
     })
 }
 
+/// `MmapAtReq::region` / `MmapResp::region` (`host/backend/protocol/src/messages.rs`):
+/// the offset is within region 3.
+const MMAP_AT_VENUS: u32 = 3;
+const ENOTSUP: i32 = 95;
+
 /// Map an RM object at an exact WDDM aperture offset. Unlike `host_mmap_within`,
-/// this never lets RM or the host choose the placement.
+/// this never lets RM or the host choose the placement. `window_offset` is within
+/// region 3, where the CPU-visible memory segment is (`ddi::bar_segment`), not
+/// within the RM window the ordinary mappings use. The host repeats the region in
+/// its answer: one that does not know regions answers 0 and is refused here.
 pub fn host_mmap_at_within(
     passive: PassiveLevel,
     adapter: &AdapterContext,
@@ -1376,6 +1384,7 @@ pub fn host_mmap_at_within(
     req[24..32].copy_from_slice(&offset.to_le_bytes());
     req[32..40].copy_from_slice(&window_offset.to_le_bytes());
     req[40..44].copy_from_slice(&(if write { 3u32 } else { 1u32 }).to_le_bytes());
+    req[44..48].copy_from_slice(&MMAP_AT_VENUS.to_le_bytes());
     let mut resp = [0u8; 64];
     let n = ctrl::raw_roundtrip(passive, adapter, &req, &mut resp, timeout_ms)
         .map_err(MapRefusal::Transport)?;
@@ -1397,6 +1406,10 @@ pub fn host_mmap_at_within(
     ) else {
         return Err(MapRefusal::Transport(VirtioError::DeviceError));
     };
+    if rd_u32(&resp, 36) != Some(MMAP_AT_VENUS) {
+        let _ = host_munmap_within(passive, adapter, handle, host_id, timeout_ms);
+        return Err(MapRefusal::Host(ENOTSUP));
+    }
     Ok(HostMapping {
         offset: u64::from(lo) | (u64::from(hi) << 32),
         size: u64::from(slo) | (u64::from(shi) << 32),

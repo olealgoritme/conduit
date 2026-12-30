@@ -391,6 +391,10 @@ pub struct NvidiaBackend {
     msg_counts: std::collections::BTreeMap<&'static str, u64>,
     /// Every live placement, by the id the guest quotes to take it back.
     live_maps: std::collections::HashMap<u32, LiveMap>,
+    /// GPU files placed in region 3 (`MMAP_AT_VENUS`), by mapping id: the
+    /// guest's file handle and the offset. The range itself is in Venus's books.
+    #[cfg(feature = "venus")]
+    segment_maps: std::collections::HashMap<u32, (u64, u64)>,
     /// Guarded buffers for parameter blocks, reused across calls.
     guards: std::cell::RefCell<crate::guarded::GuardPool>,
     /// Opens and allocations refused because their capability is off, by
@@ -520,6 +524,8 @@ impl NvidiaBackend {
             proc_files_last: Default::default(),
             msg_counts: std::collections::BTreeMap::new(),
             live_maps: std::collections::HashMap::new(),
+            #[cfg(feature = "venus")]
+            segment_maps: std::collections::HashMap::new(),
             guards: Default::default(),
             caps_refused: std::collections::BTreeMap::new(),
             vram: crate::vram::Vram::new(None),

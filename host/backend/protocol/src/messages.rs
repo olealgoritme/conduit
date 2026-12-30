@@ -383,6 +383,12 @@ pub struct MmapReq {
     pub padding: u32,
 }
 
+/// `MmapAtReq::region`: the RM window (shmid 1).
+pub const MMAP_AT_WINDOW: u32 = 0;
+/// `MmapAtReq::region`: region 3 (shmid 3), where the Windows driver's
+/// CPU-visible memory segment lives beside the Venus blobs.
+pub const MMAP_AT_VENUS: u32 = 3;
+
 /// Request payload for `MsgType::MmapAt`, following a `MsgHeader`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -393,7 +399,9 @@ pub struct MmapAtReq {
     /// Exact byte offset within the shared window, not a hint.
     pub window_offset: u64,
     pub prot: u32,
-    pub padding: u32,
+    /// Which shared-memory region `window_offset` is in: [`MMAP_AT_WINDOW`] or
+    /// [`MMAP_AT_VENUS`]. The answer repeats it in `MmapResp::region`.
+    pub region: u32,
 }
 
 /// Response payload for `MsgType::Mmap`, following a `MsgHeader`.
@@ -405,7 +413,9 @@ pub struct MmapResp {
     pub size: u64,
     /// Identifier the guest passes back to `Munmap`.
     pub mapping_id: u32,
-    pub padding: u32,
+    /// `MmapAt` only: the region the mapping was placed in, as asked for. A
+    /// backend from before regions answers 0 whatever was asked.
+    pub region: u32,
 }
 
 /// Request payload for `MsgType::Munmap`, following a `MsgHeader`.

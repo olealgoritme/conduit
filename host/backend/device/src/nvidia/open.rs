@@ -111,6 +111,9 @@ impl NvidiaBackend {
             }
         }
 
+        #[cfg(feature = "venus")]
+        self.drop_segment_maps_for_file(handle);
+
         // A pool outlives the file only as long as the VMM's mapping does, and
         // that mapping holds the file open on the host.
         if self.handle_kinds.get(&handle) == Some(&DeviceKind::Uvm) {
