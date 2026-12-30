@@ -116,14 +116,15 @@ impl Bounds {
     }
 }
 
-/// The handle table's shape (`virtio/gpu/nvrm_tables.rs`): starts at 1024, grows to 16384, at
-/// most 4096 per process. Fair share 1/8 (2048): once the table is 3/4 full (12288), a process
-/// holding 2048 or more is refused, so the last quarter (4096 slots) is only for processes
-/// below that. Four hostile processes at 4096 cannot fill it and starve the shell.
-pub const HANDLES: Bounds = Bounds::growing_fair(1024, 16, 16_384, 4_096, 8).with_restore_slack(8);
-/// The mapping table's shape: starts at 1024, grows to 8192 (the adapter-wide view table),
-/// at most 4096 per process, fair share 1/4 (2048).
-pub const MAPS: Bounds = Bounds::growing(1024, 16, 8_192, 4_096);
+/// The handle table's shape (`virtio/gpu/nvrm_tables.rs`): starts at 1024, grows to 65536, at
+/// most 16384 per process (the KMD's own client holds one per CPU host aperture run,
+/// `aperture_runs::MAX_LIVE_RUNS`). Fair share 1/8 (8192): once the table is 3/4 full (49152),
+/// a process holding 8192 or more is refused, so the last quarter (16384 slots) is only for
+/// processes below that.
+pub const HANDLES: Bounds = Bounds::growing_fair(1024, 16, 65_536, 16_384, 8).with_restore_slack(8);
+/// The mapping table's shape: starts at 1024, grows to 32768 (the adapter-wide view table),
+/// at most 16384 per process, fair share 1/4 (8192).
+pub const MAPS: Bounds = Bounds::growing(1024, 16, 32_768, 16_384);
 /// The event registry's shape, DERIVED from the handle table's: one `READY` registration per
 /// handle a process can have open (the registration checks the handle is the caller's), plus
 /// its `TRANSPORT_LOST` and `SCANOUT_RELEASED` ones, so per process the handle bound + 2 and in

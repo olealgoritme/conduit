@@ -139,7 +139,7 @@ Touches no device state, so it works with the transport down (then `device_featu
 event ops/kinds absent, `epoch = 0`). Fills: `max_buffer_bytes` (1 MiB),
 `default_timeout_ms` (30000), `supported_ops`, `supported_event_kinds` (`0b110` while events
 are usable, `0b1110` with the host's buffer-release event acked, else 0), `supported_cache_types` (`0b1111`), `device_features` (the virtio config
-`features` word read at init), `max_handles` 4096, `max_mappings` 4096 (128 and 256 under `NvWinPolicy` = 0), `max_pins` 256,
+`features` word read at init), `max_handles` 16384, `max_mappings` 16384 (128 and 256 under `NvWinPolicy` = 0), `max_pins` 256,
 `max_pin_pages` 262143, `pin_deep_kinds` (direct | indirect = 3). The `max_*` values are the
 per-process limits of section 5.
 
@@ -379,8 +379,8 @@ hold all 24 data bytes, and a handle that is neither 0 nor `0xFFFFFFFF`. Anythin
 not recorded. The reply is returned to the caller as the device wrote it.
 
 **Lifetime.** One slot is reserved before the host is asked, exactly as for `Open`: a full
-table or the per-process sanity bound (`MAX_NVRM_HANDLES_PER_OWNER`, 4096 since the tables
-grow, 128 under `NvWinPolicy` = 0; shared with every other handle; the host's own cap is 4096
+table or the per-process sanity bound (`MAX_NVRM_HANDLES_PER_OWNER`, 16384,
+128 under `NvWinPolicy` = 0; shared with every other handle; the host's own cap is 4096
 unsignalled fences) gives `NO_RESOURCES` and the host makes no fence. The handle is recorded under `device_type = 511` (`DEVICE_TYPE_FENCE`): not a value
 the host accepts in `Open`, and below 512 so it is never taken for a DRM node
 (`ScanoutFlip.owner_handle`, `IMPORT_RM`). The host reports it **once**: one
@@ -459,10 +459,10 @@ All `MAX_*` values are read from the code. "Per process" really means per device
 | `NVRM_DEFAULT_TIMEOUT_MS` | 30000 | `escape.rs` | FORWARD wait when `timeout_ms == 0` |
 | host Mmap wait / host Munmap wait / teardown `Close` wait | 30000 / 5000 / 5000 ms | `virtio/nvrm.rs` | hard-coded |
 | `ENQUEUE_RETRY_MAX_MS` | 5000 | `virtio/ctrl.rs` | ring-full retry budget before `NO_RESOURCES` |
-| `MAX_NVRM_HANDLES` | 16384 (was 1024), grows from 1024 | `nvrm_tables.rs` | SANITY bound on backend handles, all owners (in-flight Opens count); `NvWinPolicy` = 0 puts 1024 back |
-| `MAX_NVRM_HANDLES_PER_OWNER` | 4096 (was 128) | same | SANITY bound per process; `QUERY_CAPS.max_handles` reports the one in force |
-| `MAX_NVRM_MAPS` | 8192 (was 1024), grows from 1024 | same | SANITY bound on live MMAPs, all owners (equals the adapter-wide view table, `mapping.rs`); legacy 1024 |
-| `MAX_NVRM_MAPS_PER_OWNER` | 4096 (was 256) | same | `QUERY_CAPS.max_mappings`; legacy 256 |
+| `MAX_NVRM_HANDLES` | 65536, grows from 1024 | `nvrm_tables.rs` | SANITY bound on backend handles, all owners (in-flight Opens count); `NvWinPolicy` = 0 puts 1024 back |
+| `MAX_NVRM_HANDLES_PER_OWNER` | 16384 | same | SANITY bound per process; `QUERY_CAPS.max_handles` reports the one in force |
+| `MAX_NVRM_MAPS` | 32768, grows from 1024 | same | SANITY bound on live MMAPs, all owners (user views are also bound by the 8192 entries of `mapping.rs`); legacy 1024 |
+| `MAX_NVRM_MAPS_PER_OWNER` | 16384 | same | `QUERY_CAPS.max_mappings`; legacy 256 |
 | `MAX_MAP_BYTES` | 256 MiB | `virtio/nvrm.rs` | one MMAP (bounds the MDL's non-paged cost) |
 | `MAX_NVRM_PINS` | 1024 | `nvrm_tables.rs` | live pins, all owners |
 | `MAX_NVRM_PINS_PER_OWNER` | 256 | same | `QUERY_CAPS.max_pins` |
@@ -807,7 +807,7 @@ For orientation, from `src/transport_windows.c` on `feat/nvk-rm-windows-transpor
 - Host-side indeterminate cases: a timed-out `Open` or `SEMSURF_FENCE_CREATE` can leave an
   untracked host handle (a fence ends by itself within the host driver's 5 s timeout but its
   handle stays until the host side is reset); a timed-out `Close` is treated as closed.
-- Fence handles count against the per-process handle bound (4096 now, 128 before the tables grew,
+- Fence handles count against the per-process handle bound (16384,
   and again under `NvWinPolicy` = 0) with every file. A client that keeps hundreds of fences in
   flight must close fired ones promptly (section 4.6); the host's own cap is 4096 unsignalled
   fences.
@@ -1247,7 +1247,7 @@ valve.
 | byte counts, offsets, region lengths | `u64` everywhere (13.1, section 5 "Nothing assumes a 4 GiB window") |
 | `NvWinMb` parse and publish | `virtio_pci_cap64` length, `mib_u32` (exact to 4 PiB, saturating) |
 | mapping the window | never as one range. Per map: an MDL of PFNs (`IoAllocateMdl`, 8 bytes per page) mapped into the caller. `MmMapIoSpace` is only the KMD's own client, one surface at a time |
-| non-paged pool | MDLs: 2 KiB per MiB mapped (bound with `NvWinMaxMb`); tables: handle slot ~48 bytes, map slot ~40, so 16384 handles is under 1 MiB |
+| non-paged pool | MDLs: 2 KiB per MiB mapped (bound with `NvWinMaxMb`); tables: handle slot ~48 bytes, map slot ~40, so 65536 handles is about 3 MiB |
 | per-map work | `O(table)` scans under the lock (the old gauge refold per change is gone; the policy is `O(owners)`): at the 8192/16384 bounds about 10 to 30 microseconds worst case. An index by owner is the next step if the bounds are ever raised |
 | DPC per `EventReady` | ONE scan of the handle table under the virtio lock (`nvrm_handle_index`, shared by the fence-fired mark and the latch); it used to be two per event, up to 16 events per drain. The events registry scan (`signal_handle`) is over at most 1024 registrations. Still `O(table)` and not indexed: at the 16384 bound a scan is tens of microseconds, so an index by handle is the next step if tables are ever near their bound. Also `O(table)` at PASSIVE: `fence_claim_index` counts the attached fences (a counter kept at the attach/close sites would make it `O(1)`), and `nvrm_judge` / `nvrm_handle_device_type` per forwarded ioctl |
 | BAR | the guest must give the device a BAR for all three regions (above-4G decoding); the KMD reads the base from config space |

@@ -130,6 +130,7 @@ static AP_COUNTERS: crate::diag::CounterBlock = crate::diag::CounterBlock {
         f(b"ChEs", &BAR_AP_ERR_SPARSE),
         f(b"ChEb", &BAR_AP_ERR_BOUNDS),
         f(b"ChEm", &BAR_AP_ERR_MAP),
+        f(b"ChRetry", &BAR_AP_RETRIES),
         f(b"ChEu", &BAR_AP_ERR_UNRESOLVED_UNMAP),
         e(b"ChRn", &native_memory::RUNS_MAPPED),
         f(b"ChKept", &native_memory::KEPT),
@@ -348,6 +349,11 @@ unsafe fn page_array<'a, T>(
     Some(unsafe { core::slice::from_raw_parts(pages, usize::try_from(count).ok()?) })
 }
 
+/// Times a native map is made again after the host failed it.
+const MAP_RETRIES: u32 = 4;
+/// Native maps made again (`ChRetry`).
+static BAR_AP_RETRIES: AtomicU32 = AtomicU32::new(0);
+
 pub unsafe extern "C" fn dxgkddi_map_cpu_host_aperture(
     h_adapter: *mut c_void,
     map: IN_CONST_PDXGKARG_MAPCPUHOSTAPERTURE,
@@ -400,14 +406,30 @@ pub unsafe extern "C" fn dxgkddi_map_cpu_host_aperture(
             gpa: bar.gpa,
             bytes: bar.size,
         };
-        let counter = match native_memory::map_aperture(
-            passive,
-            adapter,
-            allocation.native_id,
-            window,
-            aperture,
-            memory,
-        ) {
+        // VidMm bugchecks (0x10E/0x2D) on a refused map, so a host call that failed is made
+        // again. A refused request or a full table would be refused again.
+        let mut attempt = 0u32;
+        let mapped = loop {
+            let mapped = native_memory::map_aperture(
+                passive,
+                adapter,
+                allocation.native_id,
+                window,
+                aperture,
+                memory,
+            );
+            let Err(error) = &mapped else {
+                break mapped;
+            };
+            crate::diag::record_named_bytes(b"ChFailWhy", error.code());
+            if attempt == MAP_RETRIES || !error.is_transient() {
+                break mapped;
+            }
+            attempt += 1;
+            BAR_AP_RETRIES.fetch_add(1, Ordering::Relaxed);
+            crate::virtio::ctrl::sleep_ms(passive, 1 << attempt);
+        };
+        let counter = match mapped {
             Ok(()) => {
                 BAR_AP_MAPS.fetch_add(1, Ordering::Relaxed);
                 return STATUS_SUCCESS;

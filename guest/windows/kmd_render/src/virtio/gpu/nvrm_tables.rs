@@ -51,8 +51,8 @@ pub const MAX_NVRM_HANDLES_PER_OWNER: usize = rm_limits::HANDLES.per_owner_max;
 pub const MAX_NVRM_ATTACHED_FENCES: usize = 512;
 /// Live `MMAP` mappings across every process, and per process (sanity bounds). The user
 /// views live in `AdapterContext::mappings`, one adapter-wide table of 8192 entries shared
-/// with every blob view (`mapping.rs`, `MAX_MAPPINGS`): a bound above it could never be
-/// reached, so this is it (a view refused there is counted as `NvWinRTab`).
+/// with every blob view (`mapping.rs`, `MAX_MAPPINGS`; a view refused there is counted as
+/// `NvWinRTab`). The KMD's CPU host aperture runs count here too and have no user view.
 pub const MAX_NVRM_MAPS: usize = rm_limits::MAPS.global_max;
 pub const MAX_NVRM_MAPS_PER_OWNER: usize = rm_limits::MAPS.per_owner_max;
 /// Owners the window account can hold at once (rows), see `rm_window::Account`.

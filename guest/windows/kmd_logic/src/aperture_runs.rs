@@ -28,9 +28,12 @@ use alloc::vec::Vec;
 pub const PAGE_SHIFT: u32 = 12;
 /// Pages in the largest single host mapping (`nvrm::MAX_MAP_BYTES`, 256 MiB).
 pub const MAX_RUN_PAGES: u64 = (256 << 20) >> PAGE_SHIFT;
-/// Most live runs. Each holds a host file of the KMD's RM client, which may own 4096 handles
-/// (`rm_limits::HANDLES`); half of them stay free for everything else.
-pub const MAX_LIVE_RUNS: usize = 2048;
+/// Most live runs. Steel Nomad D3D12 keeps more than 2048, and VidMm bugchecks (0x10E/0x2D)
+/// when a map is refused. Each run holds a host file and a mapping of the KMD's RM client; half
+/// of what one client may own (`rm_limits`) stays free for everything else.
+pub const MAX_LIVE_RUNS: usize = 8192;
+const _: () = assert!(MAX_LIVE_RUNS * 2 <= crate::rm_limits::HANDLES.per_owner_max);
+const _: () = assert!(MAX_LIVE_RUNS * 2 <= crate::rm_limits::MAPS.per_owner_max);
 
 /// `pages` consecutive aperture pages showing as many consecutive pages of an allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

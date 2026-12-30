@@ -153,6 +153,21 @@ pub enum MapError {
     Memory(Error),
 }
 
+impl MapError {
+    /// For diagnostics: 1 + the memory error, or 0x100 | the refusal.
+    pub const fn code(&self) -> u32 {
+        match self {
+            Self::Request(refusal) => 0x100 | *refusal as u32,
+            Self::Memory(error) => 1 + *error as u32,
+        }
+    }
+
+    /// Whether the same request may succeed a moment later.
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::Memory(Error::Host | Error::Busy))
+    }
+}
+
 impl From<ar::Refusal> for MapError {
     fn from(refusal: ar::Refusal) -> Self {
         Self::Request(refusal)
@@ -331,8 +346,7 @@ pub fn map_aperture(
     let mapped = map_request(passive, adapter, id, window, aperture, memory);
     let (op, d) = match &mapped {
         Ok(gpa) => (map_op::APERTURE_MAP, (*gpa >> ar::PAGE_SHIFT) as u32),
-        Err(MapError::Memory(error)) => (map_op::APERTURE_MAP_FAIL, 1 + *error as u32),
-        Err(MapError::Request(refusal)) => (map_op::APERTURE_MAP_FAIL, 0x100 | *refusal as u32),
+        Err(error) => (map_op::APERTURE_MAP_FAIL, error.code()),
     };
     crate::ddi::sem_watch::note_map(id, op, aperture.first().copied().unwrap_or(0), d);
     mapped.map(|_| ())
