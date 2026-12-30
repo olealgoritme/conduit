@@ -341,6 +341,9 @@ pub(crate) fn vram_read(
     out: &mut [u8],
     row_pitch: usize,
 ) -> bool {
+    if let Some(id) = crate::ddi::nv_gdi::native_of(resource_id) {
+        return crate::ddi::nv_gdi::read(passive, adapter, id, rect, out, row_pitch);
+    }
     let Some(r) = vrect(rect) else { return false };
     retry_busy(passive, || ce_vram::transfer(passive, adapter, resource_id, r, rv::Dir::Readback, out, row_pitch)).is_some()
 }
@@ -355,6 +358,9 @@ pub(crate) fn vram_write(
     data: &mut [u8],
     row_pitch: usize,
 ) -> bool {
+    if let Some(id) = crate::ddi::nv_gdi::native_of(resource_id) {
+        return crate::ddi::nv_gdi::write(passive, adapter, id, rect, data, row_pitch);
+    }
     let Some(r) = vrect(rect) else { return false };
     retry_busy(passive, || ce_vram::transfer(passive, adapter, resource_id, r, rv::Dir::Upload, data, row_pitch)).is_some()
 }

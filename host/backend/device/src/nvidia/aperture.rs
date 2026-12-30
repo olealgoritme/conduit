@@ -186,7 +186,7 @@ impl NvidiaBackend {
                 guest_phys_addr: pool.offset,
                 size: pool.len,
                 mapping_id: id,
-                padding: 0,
+                region: 0,
             },
         );
         off

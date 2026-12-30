@@ -1632,3 +1632,55 @@ fn fused_submit_holds_and_refuses_like_two_calls() {
     );
     assert!(t.venus.is_lost());
 }
+
+/// A GPU file and a blob share region 3 and its books: neither can be put
+/// over the other, and taking one out leaves the other.
+#[test]
+fn a_gpu_file_shares_region_3_with_the_blobs() {
+    let mut rig = Rig::new();
+    rig.ctx(1);
+    assert_eq!(rig.blob(1, 7, 2 * PAGE), RESP_OK_NODATA);
+    assert_eq!(rig.map(7, 4 * PAGE), RESP_OK_MAP_INFO);
+    // SAFETY: a fresh memfd, owned here.
+    let gpu = unsafe {
+        let fd = libc::memfd_create(c"gpu".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0);
+        assert_eq!(libc::ftruncate(fd, 8 * PAGE as i64), 0);
+        OwnedFd::from_raw_fd(fd)
+    };
+    let fd = gpu.as_raw_fd();
+    let region = rig.region.clone();
+
+    for (offset, len, errno) in [
+        (3 * PAGE, 2 * PAGE, libc::EBUSY),
+        (5 * PAGE, PAGE, libc::EBUSY),
+        (0, 0, libc::EINVAL),
+        (1, PAGE, libc::EINVAL),
+        (0, PAGE + 1, libc::EINVAL),
+        (HOSTMEM - PAGE, 2 * PAGE, libc::EINVAL),
+        (u64::MAX - PAGE + 1, 2 * PAGE, libc::EINVAL),
+    ] {
+        assert_eq!(
+            rig.venus.place_device(offset, len, fd, &*region),
+            Err(errno),
+            "{offset:#x}+{len:#x}"
+        );
+    }
+    assert_eq!(region.calls().len(), 1, "a refusal places nothing");
+
+    rig.venus.place_device(6 * PAGE, 2 * PAGE, fd, &*region).unwrap();
+    assert_eq!(rig.blob(1, 8, PAGE), RESP_OK_NODATA);
+    assert_eq!(rig.map(8, 7 * PAGE), RESP_ERR_INVALID_PARAMETER);
+
+    // The blob's offset is not a GPU file's to withdraw.
+    rig.venus.withdraw_device(4 * PAGE, Some(&*region));
+    assert_eq!(region.calls().len(), 2);
+    rig.venus.withdraw_device(6 * PAGE, Some(&*region));
+    assert_eq!(
+        region.calls().last(),
+        Some(&("withdraw", 6 * PAGE, 2 * PAGE))
+    );
+    rig.venus.withdraw_device(6 * PAGE, Some(&*region));
+    assert_eq!(region.calls().len(), 3, "once only");
+    assert_eq!(rig.map(8, 7 * PAGE), RESP_OK_MAP_INFO);
+}

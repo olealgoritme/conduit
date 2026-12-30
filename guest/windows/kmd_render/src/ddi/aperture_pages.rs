@@ -104,8 +104,18 @@ pub(crate) fn on() -> bool {
 /// Whether a KMD standard allocation of this standard / GDI type goes to the aperture with its
 /// pages tracked.
 pub(crate) fn wants(std_type: u32, gdi_type: u32) -> bool {
-    use helios_kmd_logic::rm_standard::{GDI_LOOKUPTABLE, GDI_STAGING_CPUVISIBLE, STD_GDISURFACE};
-    on() && std_type == STD_GDISURFACE && (gdi_type == GDI_STAGING_CPUVISIBLE || gdi_type == GDI_LOOKUPTABLE)
+    use helios_kmd_logic::rm_standard::{
+        GDI_LOOKUPTABLE, GDI_STAGING_CPUVISIBLE, STD_GDISURFACE, STD_STAGINGSURFACE,
+    };
+    // NVIDIA personality: the window surface a blt-model Present copies into. Windows reads it
+    // through its system pages, so the copy engine writes those (`ddi/native_blt.rs`).
+    if std_type == STD_STAGINGSURFACE && crate::ddi::wddm_surface::nvidia_selected() {
+        return true;
+    }
+    // `NvGdi`: the GDI executor reads what win32k drew there.
+    (on() || crate::ddi::nv_gdi::on())
+        && std_type == STD_GDISURFACE
+        && (gdi_type == GDI_STAGING_CPUVISIBLE || gdi_type == GDI_LOOKUPTABLE)
 }
 
 /// Track `resource_id` (`size` bytes). PASSIVE (CreateAllocation): the page array is allocated

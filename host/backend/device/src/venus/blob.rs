@@ -37,6 +37,11 @@ impl Maps {
         self.0.remove(&offset)
     }
 
+    /// The placement starting at `offset`, as (length, resource id).
+    fn get(&self, offset: u64) -> Option<(u64, u32)> {
+        self.0.get(&offset).copied()
+    }
+
     /// Everything, as (offset, length, resource id).
     pub(super) fn drain(&mut self) -> Vec<(u64, u64, u32)> {
         std::mem::take(&mut self.0)
@@ -179,6 +184,49 @@ impl Venus {
             RESP_OK_MAP_INFO,
             info.to_bytes()[CTRL_HDR_LEN..].to_vec(),
         ))
+    }
+
+    /// Place `len` bytes of a GPU file at `offset` of region 3: video memory
+    /// the guest maps into its CPU-visible memory segment. Held in the same
+    /// books as the blobs, under resource id 0, which no blob can have.
+    /// `Err` is an errno.
+    pub fn place_device(
+        &mut self,
+        offset: u64,
+        len: u64,
+        fd: std::os::fd::RawFd,
+        window: &dyn crate::shm::WindowPlacer,
+    ) -> std::result::Result<(), i32> {
+        let inside = offset
+            .checked_add(len)
+            .is_some_and(|end| end <= self.hostmem_len);
+        if len == 0 || !len.is_multiple_of(PAGE) || !offset.is_multiple_of(PAGE) || !inside {
+            return Err(libc::EINVAL);
+        }
+        if self.maps.overlaps(offset, len) {
+            return Err(libc::EBUSY);
+        }
+        window.place_blob(offset, len, fd).map_err(|e| {
+            log::warn!("venus: placing a GPU file at {offset:#x} in region 3: {e}");
+            libc::EINVAL
+        })?;
+        self.maps.insert(offset, len, 0);
+        Ok(())
+    }
+
+    /// Undo [`Venus::place_device`]. A blob at `offset` is left alone.
+    pub fn withdraw_device(&mut self, offset: u64, window: Option<&dyn crate::shm::WindowPlacer>) {
+        if self.maps.get(offset).is_none_or(|(_, id)| id != 0) {
+            return;
+        }
+        let Some((len, _)) = self.maps.remove(offset) else {
+            return;
+        };
+        if let Some(w) = window
+            && let Err(e) = w.withdraw_blob(offset, len)
+        {
+            log::warn!("venus: withdrawing a GPU file from region 3 at {offset:#x}: {e}");
+        }
     }
 
     pub(super) fn unmap_blob(&mut self, id: u32, env: Env<'_>) -> Answer {

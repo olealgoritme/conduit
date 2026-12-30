@@ -534,6 +534,58 @@ pub fn copy(p: &mut Push<'_>, gen: Gen, c: &CopyRect) -> Result<(), PushError> {
     )
 }
 
+/// `size` (width, height) 32-bit pixels set to `color`: the remap unit writes a constant. `dst_va`
+/// as in [`CopyRect`]. Same launch as [`copy`].
+pub fn fill_u32(
+    p: &mut Push<'_>,
+    gen: Gen,
+    dst_va: u64,
+    pitch: u32,
+    size: (u32, u32),
+    layout: SurfaceLayout,
+    color: u32,
+) -> Result<(), PushError> {
+    let line_bytes = size.0.checked_mul(REMAP_ELEMENT_BYTES).ok_or(PushError::Shape)?;
+    // A fill reads nothing; the checks of a copy onto itself cover the destination.
+    check_copy(
+        gen,
+        &CopyRect {
+            src_va: dst_va,
+            dst_va,
+            src_pitch: pitch,
+            dst_pitch: pitch,
+            line_bytes,
+            lines: size.1,
+            layout,
+            dst_layout: layout,
+            remap: Remap::SwapRb,
+            stamp: None,
+        },
+    )?;
+    p.method(
+        SUBC_CE,
+        crate::pg_gpu::CE_SET_REMAP_CONST_B,
+        &[color, crate::pg_gpu::REMAP_FILL_U32],
+    )?;
+    p.method(
+        SUBC_CE,
+        CE_OFFSET_IN_UPPER,
+        &[hi(dst_va), lo(dst_va), hi(dst_va), lo(dst_va), pitch, pitch, size.0, size.1],
+    )?;
+    let to = (CE_SET_DST_BLOCK_SIZE, CE_DST_ORIGIN_X, LAUNCH_DST_PITCH);
+    let dst_layout = surface_state(p, gen, layout, pitch, true, to)?;
+    p.method(
+        SUBC_CE,
+        CE_LAUNCH_DMA,
+        &[LAUNCH_TRANSFER_NON_PIPELINED
+            | LAUNCH_FLUSH_ENABLE
+            | LAUNCH_SRC_PITCH
+            | dst_layout
+            | LAUNCH_MULTI_LINE
+            | LAUNCH_REMAP_ENABLE],
+    )
+}
+
 /// The production push of one Present: acquire the producer's value, copy, release the KMD's
 /// completion value with WFI (the WFI waits for the copy engine), `NON_STALL_INTERRUPT` when
 /// the completion is evented. The destination is pitch-linear (a Blt destination's pages).

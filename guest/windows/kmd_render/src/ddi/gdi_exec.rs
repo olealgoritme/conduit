@@ -617,6 +617,10 @@ pub(crate) fn publish_counters() {
 /// The channel up for a job that needs it (a VRAM surface on either side): bring it up when it is
 /// cold. HPD worker only.
 fn ensure_channel(passive: PassiveLevel, adapter: &AdapterContext) -> bool {
+    // `NvGdi`: the paging copy channel brings itself up (`native_memory::rects`).
+    if crate::ddi::nv_gdi::on() {
+        return true;
+    }
     match glue::channel_state() {
         0 => true,
         1 => {
@@ -639,7 +643,7 @@ fn ensure_channel(passive: PassiveLevel, adapter: &AdapterContext) -> bool {
 /// The executor thread's first act: the channel up before any job asks (`RedirVram` on and the
 /// channel cold). PASSIVE.
 pub(crate) fn warm_up(passive: PassiveLevel, adapter: &AdapterContext) {
-    if crate::ddi::gdi_accel::on() && glue::vram_knob_on() && glue::channel_state() == 1 {
+    if crate::ddi::gdi_accel::on() && !crate::ddi::nv_gdi::on() && glue::vram_knob_on() && glue::channel_state() == 1 {
         let _ = ensure_channel(passive, adapter);
     }
 }
@@ -1574,7 +1578,34 @@ fn execute(passive: PassiveLevel, adapter: &AdapterContext, op: &Op) {
     probe_after(passive, adapter, op);
 }
 
+/// `NvGdi`: a command whose GPU surfaces are native.
+fn execute_native(passive: PassiveLevel, adapter: &AdapterContext, op: &Op) {
+    if op.engine == Engine::Drop {
+        if !matches!(op.cmd, Cmd::Escape) {
+            crate::ddi::gdi_accel::DROP.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let (dpc, spc) = cmd_pitches(&op.cmd);
+    let pitches = (
+        op.dst.map_or(0, |s| pitch_of(&s, dpc)),
+        op.srcs[0].map_or(0, |s| pitch_of(&s, spc)),
+    );
+    if crate::ddi::nv_gdi::run_ce(passive, adapter, op, opaque(op), pitches) {
+        match op.cmd {
+            Cmd::ColorFill { .. } => FILL_N.fetch_add(1, Ordering::Relaxed),
+            _ => BLT_N.fetch_add(1, Ordering::Relaxed),
+        };
+        self_check(passive, adapter, op, 1);
+    } else {
+        run_cpu_counted(passive, adapter, op);
+    }
+}
+
 fn execute_inner(passive: PassiveLevel, adapter: &AdapterContext, op: &Op) {
+    if crate::ddi::nv_gdi::on() {
+        return execute_native(passive, adapter, op);
+    }
     let fgn_copy = ga::is_foreign_copy(&op.cmd, op.dst.as_ref(), op.srcs[0].as_ref());
     // A plain copy to or from a foreign NVK image: one copy-engine copy between the image and the
     // other surface. When the copy engine cannot reach the other surface (a staging buffer outside

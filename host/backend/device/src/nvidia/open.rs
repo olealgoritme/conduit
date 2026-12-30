@@ -111,6 +111,9 @@ impl NvidiaBackend {
             }
         }
 
+        #[cfg(feature = "venus")]
+        self.drop_segment_maps_for_file(handle);
+
         // A pool outlives the file only as long as the VMM's mapping does, and
         // that mapping holds the file open on the host.
         if self.handle_kinds.get(&handle) == Some(&DeviceKind::Uvm) {
@@ -121,6 +124,8 @@ impl NvidiaBackend {
         if self.handle_kinds.get(&handle) == Some(&DeviceKind::Ctl) {
             self.vram.file_closed(handle);
         }
+
+        self.rm_policy_file_closed(handle);
 
         // Guest memory this file registered with RM. RM has let go of it by
         // now, so the span that aliased the guest's pages goes too -- and this
