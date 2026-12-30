@@ -116,8 +116,8 @@ pub mod watch {
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// `NvPerfMem` (REG_DWORD, default [`np::PERF_MEM_DEFAULT`] = 0x01, GPU-only
-/// records in video memory): the memory-performance paths of
+/// `NvPerfMem` (REG_DWORD, default [`np::PERF_MEM_DEFAULT`] = 0x0d, GPU-only
+/// records in video memory with large alignment and 64-KiB mappings): the memory-performance paths of
 /// `helios_kmd_logic::native_perf::PerfMem`, read once (PASSIVE) and mirrored to
 /// `NvPerfMemOn`. 0 keeps every old path.
 pub(crate) fn perf() -> np::PerfMem {
@@ -135,6 +135,24 @@ pub(crate) fn perf() -> np::PerfMem {
         crate::diag::record_named_bytes(b"NvPerfMemOn", value);
     }
     np::PerfMem(value)
+}
+
+/// Records that asked for compressible memory (`NvComprAsk`), got it (`NvComprOk`), and were
+/// refused by RM (`NvComprRef`).
+static COMPR_ASKED: AtomicU32 = AtomicU32::new(0);
+static COMPR_GIVEN: AtomicU32 = AtomicU32::new(0);
+static COMPR_REFUSED: AtomicU32 = AtomicU32::new(0);
+
+/// `NvCompress` (REG_DWORD, default 1): compressible video memory for the D3D records that
+/// ask for it (`np::requested_compression`). Read once (PASSIVE).
+fn compress_on() -> bool {
+    static VALUE: AtomicU32 = AtomicU32::new(u32::MAX);
+    let mut value = VALUE.load(Ordering::Relaxed);
+    if value == u32::MAX {
+        value = u32::from(crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvCompress"), 1) != 0);
+        VALUE.store(value, Ordering::Relaxed);
+    }
+    value != 0
 }
 
 /// `NvSysChunk` (REG_DWORD, default 0 = 128): pages per OS descriptor of a
@@ -1694,6 +1712,14 @@ pub fn create(
     };
     let pins = Vec::new();
     let mut huge = false;
+    let mut compression = np::requested_compression(private_bytes, private.system_backed());
+    if compression != 0 {
+        bump(&COMPR_ASKED, b"NvComprAsk");
+        if !compress_on() {
+            compression = 0;
+        }
+    }
+    let wants_compression = compression != 0;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     if id == 0 {
         return Err(Error::NoMemory);
@@ -1716,7 +1742,11 @@ pub fn create(
         (private.size, pins)
     } else {
         step(5);
-        let params = local_params(client.root, private.size);
+        let plain = local_params(client.root, private.size);
+        let mut params = plain;
+        if compression != 0 {
+            params[24..28].copy_from_slice(&np::compressed_attr(rc::SURFACE_ATTR, compression).to_le_bytes());
+        }
         // NvPerfMem 0x10: GPU-only memory of 2 MiB and more with 2-MiB pages, so
         // its 2-MiB-aligned mappings can use huge PTEs; a refusal falls back to
         // the big-page memory every other allocation gets.
@@ -1727,7 +1757,8 @@ pub fn create(
             private.size,
         ) {
             let mut huge_params = params;
-            let (attr, attr2) = np::huge_attrs(rc::SURFACE_ATTR, rc::SURFACE_ATTR2);
+            let attr = rc::get32(&params, 24).unwrap_or(rc::SURFACE_ATTR);
+            let (attr, attr2) = np::huge_attrs(attr, rc::SURFACE_ATTR2);
             huge_params[24..28].copy_from_slice(&attr.to_le_bytes());
             huge_params[28..32].copy_from_slice(&attr2.to_le_bytes());
             huge_params[72..80].copy_from_slice(&np::HUGE_PAGE.to_le_bytes());
@@ -1745,8 +1776,18 @@ pub fn create(
         } else {
             io.rm_alloc(nd::H_DEVICE, memory, rc::NV01_MEMORY_LOCAL_USER, &params)
         };
+        let reply = match reply {
+            Err(_) if compression != 0 => {
+                compression = 0;
+                io.rm_alloc(nd::H_DEVICE, memory, rc::NV01_MEMORY_LOCAL_USER, &plain)
+            }
+            reply => reply,
+        };
         match reply {
             Ok(reply) => {
+                if !np::compression_granted(rc::get32(&reply, 24).unwrap_or(0)) {
+                    compression = 0;
+                }
                 let actual = rc::get64(&reply, 64).unwrap_or(private.size);
                 if actual < private.size
                     || actual % nm::PAGE_BYTES != 0
@@ -1805,7 +1846,14 @@ pub fn create(
     } else {
         Writeback::Native(writeback)
     };
-    if writeback.apply(private_bytes).is_err() {
+    // Off, the record keeps its request as before.
+    let reported = if wants_compression {
+        bump(if compression != 0 { &COMPR_GIVEN } else { &COMPR_REFUSED }, if compression != 0 { b"NvComprOk" } else { b"NvComprRef" });
+        np::report_compression(private_bytes, compression != 0)
+    } else {
+        Some(())
+    };
+    if reported.is_none() || writeback.apply(private_bytes).is_err() {
         abandon_memory(&io, memory, &mut pins);
         return Err(Error::Invalid);
     }

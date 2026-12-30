@@ -40,7 +40,8 @@ pub fn is_gpu_only_record(bytes: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PerfMem(pub u32);
 
-/// `NvPerfMem` when the knob is absent: [`PerfMem::GPU_ONLY_VRAM`]. NVIDIA's KMD
+/// `NvPerfMem` when the knob is absent: [`PerfMem::GPU_ONLY_VRAM`], with the large
+/// alignment and the 64-KiB mappings NVIDIA's KMD gives GPU-only memory. That KMD
 /// keeps every record with `+0x10` bit 11 in video memory, and the Vulkan ICD
 /// marks its device-local buffers and images that way (67 of the 151 typed
 /// records in the vktest capture, every image among them). Reported CpuVisible instead, VidMm backs
@@ -51,7 +52,7 @@ pub struct PerfMem(pub u32);
 ///
 /// [`PerfMem::CPU_VISIBLE_APERTURE`] is opt-in and not part of the default: Steel Nomad
 /// D3D12 fails sooner with it.
-pub const PERF_MEM_DEFAULT: u32 = PerfMem::GPU_ONLY_VRAM;
+pub const PERF_MEM_DEFAULT: u32 = PerfMem::GPU_ONLY_VRAM | PerfMem::ALIGN_LARGE | PerfMem::BIG_PAGES;
 
 impl PerfMem {
     /// GPU-only allocations are not CpuVisible and prefer the memory segment
@@ -267,6 +268,50 @@ pub const fn huge_attrs(attr: u32, attr2: u32) -> (u32, u32) {
     )
 }
 
+/// The `NVOS32_ATTR_*` word the D3D UMDs ask for, unaligned in their record.
+pub const D3D_ATTR_AT: usize = 0x11e;
+/// `NVOS32_ATTR_COMPR` (13:12); 0 = none.
+pub const ATTR_COMPR_MASK: u32 = 3 << 12;
+/// `NVOS32_ATTR_FORMAT_BLOCK_LINEAR` (17:16) and `NVOS32_ATTR_DEPTH_32` (2:0): what RM wants
+/// to hear before it picks a compressible kind.
+const ATTR_BLOCK_LINEAR_32: u32 = 2 << 16 | 4;
+/// The PTE kind the KMD reports back is the upper half of the word at +0x1ac.
+pub const D3D_KIND_AT: usize = 0x1ac;
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE` there.
+const D3D_KIND_COMPRESSIBLE: u32 = 8 << 16;
+
+/// The compression (`NVOS32_ATTR_COMPR`, in place) a D3D record asks for, for GPU-only
+/// memory. A record the CPU maps, a shared one and system memory stay uncompressed.
+pub fn requested_compression(bytes: &[u8], system: bool) -> u32 {
+    if system || !nm::is_d3d_record(bytes) || !is_gpu_only_record(bytes) || nm::is_shared_record(bytes) {
+        return 0;
+    }
+    nm::get32(bytes, D3D_ATTR_AT).unwrap_or(0) & ATTR_COMPR_MASK
+}
+
+/// `attr` for compressible video memory.
+pub const fn compressed_attr(attr: u32, compression: u32) -> u32 {
+    attr & !ATTR_COMPR_MASK | ATTR_BLOCK_LINEAR_32 | compression & ATTR_COMPR_MASK
+}
+
+/// Whether RM's answered `attr` is compressible memory. RM answers `REQUIRED` (1) to a request
+/// for `ANY` (2), so any value but `NONE` is a yes.
+pub const fn compression_granted(attr: u32) -> bool {
+    attr & ATTR_COMPR_MASK != 0
+}
+
+/// Tell the UMD what a record that asked for compression got: the compressible kind, or the
+/// request taken back.
+pub fn report_compression(bytes: &mut [u8], granted: bool) -> Option<()> {
+    let (at, value) = if granted {
+        (D3D_KIND_AT, D3D_KIND_COMPRESSIBLE)
+    } else {
+        (D3D_ATTR_AT, nm::get32(bytes, D3D_ATTR_AT)? & !ATTR_COMPR_MASK)
+    };
+    bytes.get_mut(at..at + 4)?.copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
 /// `NVOS46_FLAGS_PAGE_SIZE` (11:8) values.
 pub const MAP_PAGE_4K: u32 = 1;
 pub const MAP_PAGE_BIG: u32 = 2;
@@ -429,8 +474,35 @@ mod tests {
     }
 
     #[test]
+    fn compression_is_what_the_record_asks_for() {
+        // The two 1-MiB records of the capture: attribute word 0x2000 (any), kind 8 back.
+        let mut r = record(GPU_ONLY_BIT);
+        r[D3D_ATTR_AT..D3D_ATTR_AT + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        assert_eq!(requested_compression(&r, false), 0x2000);
+        assert_eq!(requested_compression(&r, true), 0);
+        assert_eq!(compressed_attr(0x1900_0000, 0x2000), 0x1902_2004);
+        assert!(compression_granted(0x1902_1004));
+        assert!(!compression_granted(0x1902_0004));
+        let before = r.clone();
+        report_compression(&mut r, true).unwrap();
+        assert_eq!(nm::get32(&r, D3D_KIND_AT), Some(0x8_0000));
+        assert_eq!(nm::get32(&r, 0x11c), nm::get32(&before, 0x11c));
+        report_compression(&mut r, false).unwrap();
+        assert_eq!(requested_compression(&r, false), 0);
+        // CPU-mapped and shared records never.
+        let mut cpu = before.clone();
+        cpu[GPU_ONLY_AT..GPU_ONLY_AT + 4].fill(0);
+        assert_eq!(requested_compression(&cpu, false), 0);
+        let mut shared = before;
+        shared[nm::SHARED_USAGE_AT..nm::SHARED_USAGE_AT + 4].copy_from_slice(&nm::SHARED_USAGE_BIT.to_le_bytes());
+        shared[nm::SHARED_BIND_AT..nm::SHARED_BIND_AT + 4].copy_from_slice(&nm::SHARED_BIND_BIT.to_le_bytes());
+        assert_eq!(requested_compression(&shared, false), 0);
+    }
+
+    #[test]
     fn gpu_only_records_go_to_video_memory_by_default() {
-        assert_eq!(PERF_MEM_DEFAULT, PerfMem::GPU_ONLY_VRAM);
+        assert_eq!(PERF_MEM_DEFAULT, 0x0d);
+        assert!(PerfMem(PERF_MEM_DEFAULT).align_large() && PerfMem(PERF_MEM_DEFAULT).big_pages());
         assert_eq!(PerfMem(PERF_MEM_DEFAULT).gpu_only_mode(), GpuOnlyMode::VramFirst);
         // The aperture rule for CPU-visible allocations is opt-in.
         assert!(!PerfMem(PERF_MEM_DEFAULT).cpu_visible_aperture());
