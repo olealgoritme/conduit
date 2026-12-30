@@ -71,6 +71,7 @@ pub(crate) fn on() -> bool {
     let nvidia = crate::ddi::wddm_surface::nvidia_selected();
     let on = nvidia && {
         let knob = crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvGdi"), logic::KNOB_DEFAULT);
+        ALL_SURFACES.store(u32::from(knob == logic::KNOB_ALL_SURFACES), Ordering::Relaxed);
         logic::on(nvidia, knob)
     };
     STATE.store(u32::from(on), Ordering::Relaxed);
@@ -100,6 +101,12 @@ pub(crate) fn note_described(gdi_type: u32, format: u32, native: bool) {
     };
 }
 
+/// `NvGdi` is 2 (`logic::KNOB_ALL_SURFACES`).
+static ALL_SURFACES: AtomicU32 = AtomicU32::new(0);
+/// Surfaces of the user-mode driver GDI commands named, and why the last refused one was.
+static D3D_SURFACES: AtomicU32 = AtomicU32::new(0);
+static D3D_REFUSED: AtomicU32 = AtomicU32::new(0);
+
 /// The executor's resource ids of native surfaces have this bit; host resource ids never do.
 const NATIVE: u32 = 1 << 31;
 
@@ -117,12 +124,26 @@ pub(crate) const fn native_of(resource: u32) -> Option<u32> {
     }
 }
 
-/// Native allocation `id` as a surface of the GDI executor: one [`describe`] described.
+/// Native allocation `id` as a surface of the GDI executor: one [`describe`] described, or a
+/// 32-bit one of the user-mode driver (`logic::drawn_as`, knob value 2).
 pub(crate) fn surface(id: u32) -> Option<Surface> {
-    if !on() || id & NATIVE != 0 || !mem::is_gdi(id) {
+    if !on() || id & NATIVE != 0 {
         return None;
     }
     let side = mem::blt_side(id)?;
+    let format = match logic::drawn_as(&side) {
+        Ok(format) => format,
+        Err(why) => {
+            D3D_REFUSED.store(why, Ordering::Relaxed);
+            return None;
+        }
+    };
+    if !mem::is_gdi(id) {
+        if ALL_SURFACES.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        D3D_SURFACES.fetch_add(1, Ordering::Relaxed);
+    }
     let s = side.surface?;
     Some(Surface {
         resource_id: resource_of(id),
@@ -130,7 +151,7 @@ pub(crate) fn surface(id: u32) -> Option<Surface> {
         height: s.height,
         pitch: s.pitch,
         class: SurfaceClass::Vram,
-        format: logic::d3dddi_of(side.format),
+        format,
         kind_bits: helios_kmd_logic::rm_standard::STD_GDISURFACE << 4 | logic::TEXTURE,
     })
 }
@@ -513,4 +534,6 @@ pub(crate) fn publish_counters() {
     rec(b"NvGdiMaps", maps);
     rec(b"NvGdiUs", us);
     rec(b"NvGdiMaxUs", max_us);
+    rec(b"NvGdiD3d", r(&D3D_SURFACES));
+    rec(b"NvGdiD3dNo", r(&D3D_REFUSED));
 }

@@ -18,22 +18,28 @@
 //! one, pitch-linear or block-linear on either side, 32 bits per pixel.
 
 use crate::ce_present::{self as cp, Gen, Push, PushError, Remap, SurfaceLayout};
+use crate::native_blt::Side;
 use crate::native_memory::{self as nm, D3dSurface};
 
-/// `NvGdi` (REG_DWORD): 1 = on. Read once, NVIDIA personality only.
+/// `NvGdi` (REG_DWORD): 0 = off (the default), 1 = on, 2 = on, and GDI commands may also name the
+/// user-mode driver's own surfaces ([`drawn_as`]). With 2 the desktop stopped when Settings opened: a
+/// GDI submission was never reported complete, cause open. Read once, NVIDIA personality only.
 pub const KNOB: &str = "NvGdi";
 pub const KNOB_DEFAULT: u32 = 0;
 
 /// Whether the feature runs.
 pub const fn on(nvidia: bool, knob: u32) -> bool {
-    nvidia && knob == 1
+    nvidia && (knob == 1 || knob == KNOB_ALL_SURFACES)
 }
+
+/// The knob value that also draws on surfaces the KMD did not describe.
+pub const KNOB_ALL_SURFACES: u32 = 2;
 
 /// The counters `kmd_render/src/ddi/nv_gdi.rs` writes.
 pub const COUNTERS: &[&str] = &[
     "NvGdiOn", "NvGdiTex", "NvGdiStg", "NvGdiOther", "NvGdiOtherF", "NvGdiCopy", "NvGdiFill", "NvGdiRects",
     "NvGdiCpu", "NvGdiCeFail", "NvGdiCeWhy", "NvGdiRd", "NvGdiWr", "NvGdiBncFail", "NvGdiPres", "NvGdiPrFail",
-    "NvGdiPrWhy", "NvGdiMaps", "NvGdiUs", "NvGdiMaxUs",
+    "NvGdiPrWhy", "NvGdiMaps", "NvGdiUs", "NvGdiMaxUs", "NvGdiD3d", "NvGdiD3dNo",
 ];
 
 // ── the record ───────────────────────────────────────────────────────────────────────────────
@@ -63,11 +69,31 @@ const fn format_code(d3dddi: u32) -> Option<u32> {
 }
 
 /// The `D3DDDIFORMAT` of a record's format code (0 = not one of ours).
-pub const fn d3dddi_of(code: u32) -> u32 {
+#[cfg(test)]
+const fn d3dddi_of(code: u32) -> u32 {
     match code {
         0x07 => D3DDDIFMT_A8R8G8B8,
         0x09 => D3DDDIFMT_X8R8G8B8,
         _ => 0,
+    }
+}
+
+/// The `D3DDDIFORMAT` GDI draws a native surface as. Windows also names surfaces the user-mode
+/// driver made itself (Settings, Edge): the same memory with the same record fields, so they take
+/// the same copies. `Err`: what `NvGdiD3dNo` says, 1 << 16 system memory, 2 << 16 no 2D picture,
+/// 3 << 16 | format code for a format GDI commands do not reach here.
+pub const fn drawn_as(side: &Side) -> Result<u32, u32> {
+    if side.system {
+        return Err(1 << 16);
+    }
+    if side.surface.is_none() {
+        return Err(2 << 16);
+    }
+    match side.format {
+        // sRGB is how a view reads it; GDI writes the stored bytes.
+        0x07 | 0x88 => Ok(D3DDDIFMT_A8R8G8B8),
+        0x09 => Ok(D3DDDIFMT_X8R8G8B8),
+        code => Err(3 << 16 | (code & 0xffff)),
     }
 }
 
@@ -366,6 +392,21 @@ mod tests {
         11c:40000 120:80002 128:40000 130:3f0000 134:50000 138:10000 144:60000000 148:27 1e4:40000";
 
     #[test]
+    fn surfaces_of_the_3d_driver_are_drawn_by_their_format() {
+        let surface = Some(D3dSurface { width: 64, height: 64, log2_gobs_y: 3, pitch: 256 });
+        let side = |format, system, surface| Side { surface, size: 1 << 16, system, format };
+        assert_eq!(drawn_as(&side(0x07, false, surface)), Ok(D3DDDIFMT_A8R8G8B8));
+        assert_eq!(drawn_as(&side(0x88, false, surface)), Ok(D3DDDIFMT_A8R8G8B8));
+        assert_eq!(drawn_as(&side(0x09, false, surface)), Ok(D3DDDIFMT_X8R8G8B8));
+        // Channel order or pixel size differ: not GDI's.
+        for code in [0x20, 0x29, 0x36, 0] {
+            assert_eq!(drawn_as(&side(code, false, surface)), Err(3 << 16 | code));
+        }
+        assert_eq!(drawn_as(&side(0x07, true, surface)), Err(1 << 16));
+        assert_eq!(drawn_as(&side(0x07, false, None)), Err(2 << 16));
+    }
+
+    #[test]
     fn the_records_are_the_captured_ones() {
         assert_eq!(record(STAGING, 1024, 64, 21).unwrap()[..], captured(STAGING_1024X64)[..]);
         assert_eq!(record(TEXTURE, 993, 519, 21).unwrap()[..], captured(TEXTURE_993X519)[..]);
@@ -404,7 +445,7 @@ mod tests {
         for (kind, w, h, format) in [(2, 64, 64, 21), (4, 64, 64, 28), (1, 64, 64, 28), (1, 0, 64, 21), (1, 64, 20000, 21)] {
             assert!(record(kind, w, h, format).is_none());
         }
-        assert!(!on(false, 1) && !on(true, 0) && !on(true, 2) && on(true, 1));
+        assert!(!on(false, 1) && !on(true, 0) && on(true, 1) && on(true, 2) && !on(true, 3));
         assert_eq!(KNOB_DEFAULT, 0);
     }
 
