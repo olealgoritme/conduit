@@ -1173,7 +1173,7 @@ unsafe fn write_aperture_descriptor(
     unsafe { spec.write_into_v4(seg) };
 }
 
-/// Knob `NvBudgetGrp` (REG_DWORD, default 0, NVIDIA personality only): the VidMm budget
+/// Knob `NvBudgetGrp` (REG_DWORD, default 1, NVIDIA personality only): the VidMm budget
 /// groups. dxgmms2 puts a segment in budget group 0 (LOCAL) only with `LocalBudgetGroup`, in
 /// group 1 (NON_LOCAL) only with `NonLocalBudgetGroup`, and otherwise in none. With no
 /// `NonLocalBudgetGroup` segment at all it makes LOCAL a system-memory group (half of the
@@ -1182,8 +1182,8 @@ unsafe fn write_aperture_descriptor(
 /// segment set mixes grouped and ungrouped segments, so the flags go on every segment
 /// together. 1: the aperture is `NonLocalBudgetGroup`, the memory segment (BAR, or the
 /// paging-RAM segment of the `BarSegMode=0` shape) `LocalBudgetGroup`. 0 keeps the ungrouped
-/// flags. Off by default: the memory segment's flags reach VidMm only with `SegStride`, and
-/// without them LOCAL has size 0 and dxgmms2's commit telemetry divides by it (0x7E). Read at each QUERYSEGMENT4 (AddAdapter); `NvBudgetGrpOn` mirrors the effective
+/// flags. Ignored without [`caller_stride_honoured`]: the memory segment's flags do not reach VidMm
+/// then, LOCAL has size 0 and dxgmms2's commit telemetry divides by it (0x7E). Read at each QUERYSEGMENT4 (AddAdapter); `NvBudgetGrpOn` mirrors the effective
 /// value (written only in the NVIDIA personality). A rejected flag would fail AddAdapter
 /// (Code 43): set the value to 0 offline to recover.
 ///
@@ -1195,10 +1195,10 @@ unsafe fn write_aperture_descriptor(
 /// `NvBudgetGrpOn` records bit 0 = aperture group, bit 1 = memory group.
 /// Returns (aperture group, memory segment group).
 fn nv_budget_groups() -> (bool, bool) {
-    if !crate::ddi::wddm_surface::nvidia_selected() {
+    if !crate::ddi::wddm_surface::nvidia_selected() || !caller_stride_honoured() {
         return (false, false);
     }
-    let knob = crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvBudgetGrp"), 0);
+    let knob = crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvBudgetGrp"), 1);
     let (aperture, memory) = match knob {
         0 => (false, false),
         2 => (true, false),
@@ -1297,6 +1297,14 @@ unsafe fn write_bar_knob_descriptor(
     unsafe { spec.write_into_v4(seg) };
 }
 
+/// `SegStride` (REG_DWORD, default 1 in the NVIDIA personality, else 0): place the segment
+/// descriptors with the caller's stride, so that VidMm sees the memory segment's real flags. It
+/// then calls MapCpuHostAperture for native allocations, and a refusal there is a 0x10E bugcheck.
+fn caller_stride_honoured() -> bool {
+    let default = u32::from(crate::ddi::wddm_surface::nvidia_selected());
+    crate::diag::read_config_dword(crate::diag::KnobName::new(b"SegStride"), default) != 0
+}
+
 /// The element size of dxgkrnl's `pSegmentDescriptor` array.
 ///
 /// On the descriptor pass the caller states it in `SegmentDescriptorStride`; a value at
@@ -1304,11 +1312,7 @@ unsafe fn write_bar_knob_descriptor(
 /// as it is. The count pass passes 0, and so may an older dxgkrnl: both get the WDK size.
 fn segment_descriptor_stride(caller_stride: usize, descriptor_pass: bool) -> usize {
     let own = size_of::<DXGK_SEGMENTDESCRIPTOR4>();
-    // `SegStride` (REG_DWORD, default 0): 1 places the descriptors with the caller's stride.
-    // Off by default: with the memory segment's real flags VidMm calls MapCpuHostAperture
-    // for native allocations, and a refusal there is a 0x10E bugcheck.
-    let honour = crate::diag::read_config_dword(crate::diag::KnobName::new(b"SegStride"), 0) != 0;
-    let stride = if honour && descriptor_pass && (own..=4 * own).contains(&caller_stride) {
+    let stride = if caller_stride_honoured() && descriptor_pass && (own..=4 * own).contains(&caller_stride) {
         caller_stride
     } else {
         own
