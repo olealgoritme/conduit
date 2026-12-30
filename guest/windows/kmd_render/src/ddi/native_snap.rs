@@ -46,6 +46,13 @@
 //! `NvSnapAuto` (automatic ones this boot), `NvSnapFail` (snapshots that could not allocate),
 //! `NvSnapMsEff` (`NvSnapMs` in force).
 //!
+//! `NvSnapRaw` (REG_BINARY, with the first error snapshot, or the latest automatic one before
+//! it) holds the busy and failed queues unabridged: for each the last
+//! `RAW_ENTRIES` GPFIFO entries before GP_PUT with their whole segments, after the memory at the
+//! GPU VAs in `NvRawVa0`..`NvRawVa7` (VA >> 8 each, 0 = none; `NvRawLen` bytes, default 4096).
+//! Records of dwords: `RAW_MAGIC`, channel id (or `RAW_VA` for a VA), GPFIFO index, VA low, VA
+//! high, dwords, read status, then the dwords.
+//!
 //! The registered queues are pinned (`hws::snap_slots`, DestroyHwQueue waits) only while
 //! their own state, USERD and GPFIFO windows are copied; the pushbuffer reads, the decoding,
 //! the VA lookups and the semaphore reads run after, by process key and GPU VA through
@@ -376,6 +383,10 @@ fn heap<T: Clone>(n: usize, fill: T) -> Option<Vec<T>> {
 /// Take one snapshot and publish it. PASSIVE (the mirror thread).
 fn take(passive: PassiveLevel, adapter: &AdapterContext, reason: u32, trigger: usize, snap_ms: u32) {
     let t0 = crate::adapter::foreign_scanout::now_100ns();
+    // A stalled queue: keep the page-table operations that led up to it (`NvPtRing`).
+    if trigger != 0 && ERR_KEPT.load(Ordering::Relaxed) == 0 {
+        super::pt_ring::fault(u32::MAX, reason);
+    }
     let (Some(mut buf), Some(mut store), Some(mut words)) = (
         heap(ns::BLOB_CAP, 0u8),
         heap(ns::VA_TABLE_CAP, ns::VaEntry::default()),
@@ -431,6 +442,9 @@ fn take(passive: PassiveLevel, adapter: &AdapterContext, reason: u32, trigger: u
         }
     });
 
+    if trigger != 0 && ERR_KEPT.load(Ordering::Relaxed) == 0 {
+        write_raw(passive, adapter, &copied);
+    }
     let now = crate::adapter::foreign_scanout::now_100ns();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let (submits, ticks, hang_ms) = hws::snap_counters();
@@ -540,6 +554,106 @@ fn keep(reason: u32, seq: u32, blob: &[u8], longest_ms: u32) {
             crate::diag::record_named_bytes(b"NvSnapPreN", pre_seq);
         }
     }
+}
+
+/// `NvSnapRaw`: record marker, the channel id of a VA record, entries per queue, the
+/// largest segment kept, the blob's size.
+const RAW_MAGIC: u32 = 0x5741_5253;
+const RAW_VA: u32 = u32::MAX;
+const RAW_ENTRIES: u32 = 256;
+const RAW_SEG_DWORDS: u32 = 0x4000;
+const RAW_CAP_DWORDS: usize = 220 * 1024;
+const RAW_VA_KNOBS: [crate::diag::KnobName; 8] = [
+    crate::diag::KnobName::new(b"NvRawVa0"),
+    crate::diag::KnobName::new(b"NvRawVa1"),
+    crate::diag::KnobName::new(b"NvRawVa2"),
+    crate::diag::KnobName::new(b"NvRawVa3"),
+    crate::diag::KnobName::new(b"NvRawVa4"),
+    crate::diag::KnobName::new(b"NvRawVa5"),
+    crate::diag::KnobName::new(b"NvRawVa6"),
+    crate::diag::KnobName::new(b"NvRawVa7"),
+];
+
+/// One `NvSnapRaw` record: `len` dwords at `va`, cut to the room left. False = blob full.
+fn raw_record(
+    out: &mut Vec<u32>,
+    reader: &mut Reader<'_>,
+    process: usize,
+    ids: [u32; 2],
+    va: u64,
+    len: u32,
+) -> bool {
+    let len = len.min(RAW_SEG_DWORDS) as usize;
+    let at = out.len();
+    if at + 7 + len > RAW_CAP_DWORDS {
+        return false;
+    }
+    out.extend_from_slice(&[RAW_MAGIC, ids[0], ids[1], va as u32, (va >> 32) as u32, len as u32, 0]);
+    // Within the capacity reserved by `write_raw`: no allocation here.
+    out.resize(at + 7 + len, 0);
+    let status = reader.words(process, va, &mut out[at + 7..]);
+    out[at + 6] = status;
+    true
+}
+
+/// Write `NvSnapRaw`: every busy or failed queue of `copied`.
+fn write_raw(passive: PassiveLevel, adapter: &AdapterContext, copied: &[Copied]) {
+    let stuck = |c: &&Copied| busy(&c.slot) || c.slot.error;
+    let mut out: Vec<u32> = Vec::new();
+    if out.try_reserve_exact(RAW_CAP_DWORDS).is_err() {
+        return;
+    }
+    let mut reader = Reader {
+        passive,
+        adapter,
+        deadline: crate::adapter::foreign_scanout::now_100ns() + 5 * ns::READ_BUDGET_100NS,
+        budget_hit: false,
+    };
+    let len = crate::diag::read_config_dword(crate::diag::KnobName::new(b"NvRawLen"), 4096);
+    for (i, knob) in RAW_VA_KNOBS.into_iter().enumerate() {
+        let page = crate::diag::read_config_dword(knob, 0);
+        if page == 0 || page == u32::MAX {
+            continue;
+        }
+        // Once per process: `ids[1]` = the knob's number | the queue's channel id << 8.
+        for (k, c) in copied.iter().enumerate().filter(|(_, c)| stuck(c)) {
+            let process = c.snap.process_key;
+            if copied[..k].iter().filter(stuck).any(|b| b.snap.process_key == process) {
+                continue;
+            }
+            let id = i as u32 | ns::token_chid(c.snap.token) << 8;
+            let _ = raw_record(&mut out, &mut reader, process, [RAW_VA, id], u64::from(page) << 8, len / 4);
+        }
+    }
+    // The least-used queues first: an app stuck at its start is not crowded out.
+    for limit in [RAW_ENTRIES, u32::MAX] {
+        for c in copied.iter().filter(stuck) {
+            let s = &c.snap;
+            if (s.kmd_gp_put <= RAW_ENTRIES) != (limit == RAW_ENTRIES) {
+                continue;
+            }
+            let entries = s.ring_entries.max(1);
+            let n = RAW_ENTRIES.min(s.kmd_gp_put).min(entries);
+            for k in 0..n {
+                let index = (s.kmd_gp_put - n + k) % entries;
+                let mut e = [0u32; 2];
+                if reader.words(s.process_key, s.gpfifo_va + 8 * u64::from(index), &mut e) != ns::RD_OK {
+                    break;
+                }
+                let entry = ns::gp_entry(e[0], e[1]);
+                if ns::is_nop(entry) || entry.dwords == 0 {
+                    continue;
+                }
+                let ids = [ns::token_chid(s.token), index];
+                if !raw_record(&mut out, &mut reader, s.process_key, ids, entry.va, entry.dwords) {
+                    break;
+                }
+            }
+        }
+    }
+    // SAFETY: the initialised dwords of `out`, read as bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), 4 * out.len()) };
+    crate::diag::record_named_binary(b"NvSnapRaw", bytes);
 }
 
 /// USERD GP_GET as a dword index.

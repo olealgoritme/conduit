@@ -6,9 +6,9 @@
 //! up to `pt::TOUCH_SPAN_MAX` stores into the last-touch table: legal at any IRQL (no lock, no
 //! allocation).
 //!
-//! Published by the registry mirror's pass ([`publish`], PASSIVE): `NvPtRing` / `NvPtLast` at
+//! Published by the registry mirror's pass ([`publish`], PASSIVE): `NvPtRingP` / `NvPtLast` at
 //! most every [`PUBLISH_EVERY_MS`] while records arrive; after a native channel fault was seen
-//! ([`fault`], from the HWS poll) the next pass writes `NvPtRingF` / `NvPtLastF` (the fault
+//! ([`fault`], from the HWS poll or a stall snapshot) the next pass writes `NvPtRingF` / `NvPtLastF` (the fault
 //! snapshot; the table stops changing from the fault until then) and asks for that pass at
 //! once. `NvPtOn` = the knob in force (re-read on every publish attempt, so it can be turned on
 //! without a reboot), `NvPtHead` = records ever written (low 32 bits), `NvPtPubN` = snapshots,
@@ -194,7 +194,7 @@ pub(crate) fn publish() {
             return;
         }
         if let Some(ring) = snapshot_ring(pt::HDR_ON) {
-            crate::diag::record_named_binary(b"NvPtRing", &ring);
+            crate::diag::record_named_binary(b"NvPtRingP", &ring);
         }
         if let Some(table) = snapshot_table(pt::HDR_ON) {
             crate::diag::record_named_binary(b"NvPtLast", &table);

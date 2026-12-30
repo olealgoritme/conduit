@@ -392,7 +392,7 @@ mod tests {
     fn the_counters_the_driver_writes_are_listed_and_fit() {
         for n in COUNTERS
             .iter()
-            .chain(["NvPtRing", "NvPtRingF", "NvPtLast", "NvPtLastF"].iter())
+            .chain(["NvPtRingP", "NvPtRingF", "NvPtLast", "NvPtLastF"].iter())
         {
             assert!(n.len() <= 14, "{n}");
         }
@@ -402,7 +402,7 @@ mod tests {
         };
         for n in COUNTERS
             .iter()
-            .chain(["NvPtRing", "NvPtRingF", "NvPtLast", "NvPtLastF"].iter())
+            .chain(["NvPtRingP", "NvPtRingF", "NvPtLast", "NvPtLastF"].iter())
         {
             assert!(text.contains(&std::format!("b\"{n}\"")), "{n} not written by ddi/pt_ring.rs");
         }
