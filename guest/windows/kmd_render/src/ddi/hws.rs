@@ -408,6 +408,7 @@ pub(crate) fn publish_counters() {
     crate::diag::record_named_bytes(b"HwsBands", r(&BANDS));
     crate::diag::record_named_bytes(b"HwsLogBuf", r(&LOG_BUFFERS));
     crate::diag::record_named_bytes(b"HwsEngReset", r(&ENGINE_RESETS));
+    crate::diag::record_named_bytes(b"HwsSigHeld", r(&crate::ddi::submit_command::SIGNALS_HELD));
     crate::diag::record_named_bytes(b"HwsEngResume", r(&ENGINE_RESUMES));
     crate::diag::record_named_bytes(b"HwsSmf", r(&SMF));
     crate::diag::record_named_bytes(b"HwsSmfKind", r(&SMF_KINDS));
@@ -2327,6 +2328,8 @@ pub unsafe extern "C" fn dxgkddi_reset_hw_engine(
     // SAFETY: our adapter context; dxgkrnl's live args.
     let adapter = unsafe { &*(h_adapter as *const AdapterContext) };
     let node = unsafe { (*args).NodeOrdinal };
+    // No fence interrupt for this node until `dxgkddi_resume_hw_engine`.
+    crate::ddi::submit_command::hold_node_signals(node);
     let _ = recover_native(adapter, Recover::Engine(node));
     after_submit(adapter, 0, None, 0);
     STATUS_SUCCESS
@@ -2341,9 +2344,12 @@ pub unsafe extern "C" fn dxgkddi_resume_hw_engine(
         return STATUS_INVALID_PARAMETER;
     }
     ENGINE_RESUMES.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: our adapter context.
+    // SAFETY: our adapter context; dxgkrnl's live args.
     let adapter = unsafe { &*(h_adapter as *const AdapterContext) };
+    let node = unsafe { (*args).NodeOrdinal };
+    let owed = crate::ddi::submit_command::release_node_signals(node_bit(node));
     after_submit(adapter, 0, None, 0);
+    signal_nodes(adapter, owed);
     STATUS_SUCCESS
 }
 

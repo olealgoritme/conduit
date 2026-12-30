@@ -351,6 +351,7 @@ pub const COUNTERS: &[&str] = &[
     "HwsBands",
     "HwsLogBuf",
     "HwsEngReset",
+    "HwsSigHeld",
     "HwsEngResume",
     "HwsSmf",
     "HwsSmfKind",

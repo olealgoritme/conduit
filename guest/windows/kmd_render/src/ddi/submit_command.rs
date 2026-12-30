@@ -967,7 +967,23 @@ pub(crate) unsafe fn signal_dma_completed(
 /// [`notify_at_dirql`]: dxgkrnl re-reads the monitored fences waited on for that
 /// node. Used only by the NVIDIA personality's HW queues (`ddi::hws`). No
 /// ordering state, so no notification lock. Callable at <= DIRQL.
+///
+/// Nothing is raised for a node whose engine is being reset ([`hold_node_signals`]); the
+/// signal is owed and raised by [`release_node_signals`].
 pub(crate) unsafe fn signal_monitored_fence(dxgkrnl: &DXGKRNL_INTERFACE, node: u32) -> NTSTATUS {
+    let bit = 1u32.checked_shl(node).unwrap_or(0);
+    if SIGNAL_HOLD.load(Ordering::Acquire) & bit != 0 {
+        SIGNAL_OWED.fetch_or(bit, Ordering::SeqCst);
+        // The release may have run between the check and the line above: whoever takes the
+        // owed bit back raises the signal.
+        if SIGNAL_HOLD.load(Ordering::SeqCst) & bit != 0 {
+            SIGNALS_HELD.fetch_add(1, Ordering::Relaxed);
+            return STATUS_SUCCESS;
+        }
+        if SIGNAL_OWED.fetch_and(!bit, Ordering::SeqCst) & bit == 0 {
+            return STATUS_SUCCESS;
+        }
+    }
     let mut interrupt = unsafe { core::mem::zeroed::<DXGKARGCB_NOTIFY_INTERRUPT_DATA>() };
     interrupt.InterruptType = _DXGK_INTERRUPT_TYPE::DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
     // SAFETY: MonitoredFenceSignaled is the arm for this interrupt type.
@@ -976,6 +992,27 @@ pub(crate) unsafe fn signal_monitored_fence(dxgkrnl: &DXGKRNL_INTERFACE, node: u
     signaled.EngineOrdinal = 0;
     // SAFETY: fully-initialized packet, live for the call.
     unsafe { notify_at_dirql(dxgkrnl, &mut interrupt) }
+}
+
+/// Nodes between `DxgkDdiResetHwEngine` and `DxgkDdiResumeHwEngine`, the nodes whose
+/// `MONITORED_FENCE_SIGNALED` was held meanwhile, and how many were (`HwsSigHeld`).
+///
+/// dxgmms2 (`VidSchiResetHwEngine`) marks the node resetting after the reset DDI returned,
+/// clears the mark just before it calls the resume DDI, and bugchecks (0x119/0x10,
+/// `VidSchDdiNotifyInterruptWorker`) on a fence interrupt for the node in between.
+static SIGNAL_HOLD: AtomicU32 = AtomicU32::new(0);
+static SIGNAL_OWED: AtomicU32 = AtomicU32::new(0);
+pub(crate) static SIGNALS_HELD: AtomicU32 = AtomicU32::new(0);
+
+/// `DxgkDdiResetHwEngine` entry: hold the fence interrupts of `node`.
+pub(crate) fn hold_node_signals(node: u32) {
+    SIGNAL_HOLD.fetch_or(1u32.checked_shl(node).unwrap_or(0), Ordering::AcqRel);
+}
+
+/// The engine of the nodes in `mask` runs again: returns those whose signal is owed.
+pub(crate) fn release_node_signals(mask: u32) -> u32 {
+    SIGNAL_HOLD.fetch_and(!mask, Ordering::SeqCst);
+    SIGNAL_OWED.fetch_and(!mask, Ordering::SeqCst) & mask
 }
 
 /// `DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT` for `node` (engine 0), see
@@ -1983,6 +2020,8 @@ pub unsafe extern "C" fn dxgkddi_restart_from_timeout(h_adapter: *mut c_void) ->
         return STATUS_INVALID_PARAMETER;
     }
 
+    // An adapter-wide reset ends every engine reset with it.
+    let _ = release_node_signals(u32::MAX);
     STATUS_SUCCESS
 }
 
